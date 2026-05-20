@@ -1,0 +1,136 @@
+# MSYS2 Installer
+
+This project installs a machine-wide MSYS2 + zsh environment for Windows.
+
+## User entry points
+
+- `Install.cmd`
+- `Clean.cmd`
+- `Restore.cmd`
+
+Each command opens PowerShell with execution policy bypass for this script only.
+If administrator rights are required, the PowerShell script asks for UAC elevation.
+
+The command entry points switch the console to UTF-8 and run installer subprocesses
+with `LANG=C.UTF-8` / `LC_ALL=C.UTF-8`. This avoids mojibake in classic Console
+Host when MSYS2 tools emit UTF-8 output.
+
+## Machine-level state
+
+The installer owns the MSYS2 root and the Start Menu shortcut:
+
+```text
+C:\Program Files\MSYS2
+C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Zsh Prompt.lnk
+```
+
+The installer can optionally create:
+
+```text
+C:\ProgramData\WindowsZshInstaller\bin\zsh.cmd
+```
+
+When `-AddCommandShim` is used, the installer adds only
+`C:\ProgramData\WindowsZshInstaller\bin` to the machine PATH. That directory
+contains a small `zsh.cmd` shim, so `cmd.exe` and PowerShell can start zsh by
+running:
+
+```cmd
+zsh
+```
+
+The full MSYS2 `usr\bin` directory is intentionally not added to PATH, because
+it contains tools such as `find.exe` and `sort.exe` whose names collide with
+Windows tools.
+
+The script uses the official MSYS2 base self-extracting archive, not the GUI
+installer. The base archive contains the MSYS2 files only and does not create
+per-user Start Menu entries, a registry uninstall entry, or other Windows shell
+integration. This wrapper owns the machine-wide Windows integration explicitly.
+
+`Clean.cmd` removes the machine-wide MSYS2 root. Packages later installed with
+`pacman`, such as `git`, `vim`, `make`, or `gcc`, are removed with that root.
+
+## Required C:\opt compatibility layout
+
+The installer also requires a hidden/system `C:\opt` compatibility layout. This
+layout avoids path problems caused by spaces in `Program Files`.
+
+The targets are resolved through Windows Known Folder APIs, not hard-coded
+directory strings.
+
+On AMD64/X64 Windows:
+
+```text
+C:\opt\x86_64 -> official 64-bit Program Files
+C:\opt\i386   -> official x86 Program Files
+```
+
+On ARM64 Windows:
+
+```text
+C:\opt\aarch64 -> official native Program Files
+C:\opt\x86_64  -> official x64/native Program Files
+C:\opt\i386    -> official x86 Program Files
+```
+
+`Clean.cmd` and MSI uninstall intentionally do not remove this layout. It is a
+shared machine compatibility layer, contains only junctions, and uses negligible
+disk space.
+
+This installer supports AMD64/X64 and ARM64 Windows only.
+
+## User data
+
+The installer does not create or remove per-user zsh files:
+
+```text
+%USERPROFILE%\.zshrc
+%USERPROFILE%\.zsh\
+%USERPROFILE%\.zsh_history
+```
+
+MSYS2 is configured with `db_home: windows`, so each Windows user gets their own
+home directory automatically.
+
+## Default zsh behavior
+
+The installer writes a machine-level `/etc/zsh/zshrc` inside the MSYS2 root.
+It provides a default prompt, history settings, and completion setup. A user's
+own `~/.zshrc` runs after this file and can override it.
+
+## Logging and future MSI UI
+
+The PowerShell installer writes:
+
+- human-readable logs to `logs\*.log`
+- machine-readable progress events to `logs\*.jsonl`
+
+The JSONL progress stream is intended for a future MSI, bootstrapper, or custom
+installer UI.
+
+## Direct PowerShell usage
+
+```powershell
+.\WindowsZshInstaller.ps1 install
+.\WindowsZshInstaller.ps1 clean
+.\WindowsZshInstaller.ps1 restore
+.\WindowsZshInstaller.ps1 status
+```
+
+To also create the optional `zsh` command for `cmd.exe` and PowerShell:
+
+```powershell
+.\WindowsZshInstaller.ps1 install -AddCommandShim
+.\WindowsZshInstaller.ps1 restore -AddCommandShim
+```
+
+MSI mapping later:
+
+```text
+Install   -> WindowsZshInstaller.ps1 install
+Uninstall -> WindowsZshInstaller.ps1 clean
+Repair    -> WindowsZshInstaller.ps1 restore
+```
+
+An MSI can expose `-AddCommandShim` as an optional checkbox.

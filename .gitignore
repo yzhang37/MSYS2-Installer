@@ -1,0 +1,7 @@
+out/
+logs/
+sandbox/logs/
+sandbox/payload/
+sandbox/manual-payload/
+sandbox/uac-payload/installer/
+sandbox/MSYS2InstallerTest.generated.wsb
