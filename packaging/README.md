@@ -11,7 +11,20 @@ Implemented:
 .\WindowsZshInstaller.ps1 install
 .\WindowsZshInstaller.ps1 clean
 .\WindowsZshInstaller.ps1 restore
+.\WindowsZshInstaller.ps1 repair
+.\WindowsZshInstaller.ps1 modify
 .\WindowsZshInstaller.ps1 status
+```
+
+Action boundaries:
+
+```text
+install  -> initial machine-wide MSYS2 + zsh setup
+clean    -> remove the installer-owned MSYS2 root and Windows entries
+restore  -> clean, then install again; this deletes pacman-installed packages
+repair   -> refresh Windows entries and defaults without deleting MSYS2 packages
+modify   -> change explicit optional feature selections
+status   -> inspect current state
 ```
 
 ## Stage 2: Double-click entry points
@@ -22,6 +35,7 @@ Implemented:
 Install.cmd
 Clean.cmd
 Restore.cmd
+Repair.cmd
 ```
 
 These are for early manual testing and for users before an MSI exists.
@@ -33,12 +47,27 @@ Future MSI mapping:
 ```text
 Install   -> WindowsZshInstaller.ps1 install -Quiet
 Uninstall -> WindowsZshInstaller.ps1 clean -Quiet
-Repair    -> WindowsZshInstaller.ps1 restore -Quiet
+Repair    -> WindowsZshInstaller.ps1 repair -Quiet
+Modify    -> WindowsZshInstaller.ps1 modify -Quiet
+Reset     -> WindowsZshInstaller.ps1 restore -Quiet
 ```
 
-If the user selects "Add zsh command to cmd.exe and PowerShell PATH", append
-`-AddCommandShim` to the install or repair command. Uninstall always calls
-`clean` and removes the shim if it exists.
+If the user selects "Add zsh command to cmd.exe and PowerShell PATH" during
+install, append `-AddCommandShim` to the install command. If the user changes
+that feature later, use MSI Modify:
+
+```text
+Enable zsh command  -> WindowsZshInstaller.ps1 modify -Quiet -AddCommandShim
+Disable zsh command -> WindowsZshInstaller.ps1 modify -Quiet -RemoveCommandShim
+```
+
+Uninstall always calls `clean` and removes the shim if it exists.
+
+MSI Repair should be non-destructive. It should recreate `Zsh Prompt.lnk`,
+refresh machine-level zsh defaults, verify the `C:\opt` compatibility layout,
+and repair an existing optional shim if it is already configured. It should not
+change optional feature selections. `restore` remains available as an explicit
+reset-to-initial-state operation, not as normal MSI Repair.
 
 The MSI should present the `C:\opt` compatibility layout as a required
 precondition. The layout is created or verified during install/repair, but it is

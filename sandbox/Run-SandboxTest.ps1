@@ -31,11 +31,15 @@ switch ($OsArchitecture) {
         $ExpectedOptLinkNames = @('x86_64', 'i386')
         $Msys2OptLinkName = 'x86_64'
         $Msys2Environment = 'ucrt64'
+        $GitPackageName = 'mingw-w64-ucrt-x86_64-git'
+        $GitExePath = 'C:\Program Files\MSYS2\ucrt64\bin\git.exe'
     }
     'Arm64' {
         $ExpectedOptLinkNames = @('aarch64', 'x86_64', 'i386')
         $Msys2OptLinkName = 'aarch64'
         $Msys2Environment = 'clangarm64'
+        $GitPackageName = 'mingw-w64-clang-aarch64-git'
+        $GitExePath = 'C:\Program Files\MSYS2\clangarm64\bin\git.exe'
     }
     default {
         throw "Unsupported sandbox OS architecture: $OsArchitecture"
@@ -87,6 +91,57 @@ function Invoke-InstallerAction {
 
     if ($exitCode -ne 0) {
         throw "Installer action $Action failed with exit code $exitCode. See $logPath and $consolePath."
+    }
+}
+
+function Invoke-Msys2Command {
+    param(
+        [string]$Command,
+        [string]$LogName
+    )
+
+    $bash = 'C:\Program Files\MSYS2\usr\bin\bash.exe'
+    if (-not (Test-Path -LiteralPath $bash)) {
+        throw "MSYS2 bash is missing: $bash"
+    }
+
+    $logPath = Join-Path $HostLogsDir $LogName
+    Write-RunnerLog "Running MSYS2 command: $Command"
+    & $bash -lc $Command *> $logPath
+    $exitCode = $LASTEXITCODE
+    Write-RunnerLog "MSYS2 command exited with $exitCode"
+
+    if ($exitCode -ne 0) {
+        throw "MSYS2 command failed with exit code $exitCode. See $logPath."
+    }
+}
+
+function Install-ExtraGitPackage {
+    Invoke-Msys2Command -Command "pacman -S --needed --noconfirm $GitPackageName" -LogName 'extra-git-install.log'
+}
+
+function Assert-ExtraGitPackage {
+    param(
+        [bool]$Expected,
+        [string]$Label
+    )
+
+    $exists = Test-Path -LiteralPath $GitExePath
+    Write-RunnerLog "$Label git path exists=$exists path=$GitExePath"
+
+    if ($Expected -and -not $exists) {
+        throw "$Label expected extra Git package to exist at $GitExePath"
+    }
+    if (-not $Expected -and $exists) {
+        throw "$Label expected extra Git package to be removed, but found $GitExePath"
+    }
+
+    if ($Expected) {
+        $versionLog = Join-Path $HostLogsDir ("extra-git-version-{0}.log" -f (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-')))
+        & $GitExePath --version *> $versionLog
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label Git version probe failed. See $versionLog."
+        }
     }
 }
 
@@ -223,14 +278,31 @@ try {
     Invoke-InstallerAction 'status'
     Invoke-InstallerAction 'install'
     Assert-Installed -ExpectCommandShim $false
-    Invoke-InstallerAction 'status'
-    Invoke-InstallerAction 'clean'
-    Assert-Clean
-    Invoke-InstallerAction 'restore' -ExtraArguments @('-AddCommandShim')
+    Install-ExtraGitPackage
+    Assert-ExtraGitPackage -Expected $true -Label 'after-pacman-install'
+
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommandShim')
     Assert-Installed -ExpectCommandShim $true
+    Assert-ExtraGitPackage -Expected $true -Label 'after-modify-add'
+
+    Invoke-InstallerAction 'repair'
+    Assert-Installed -ExpectCommandShim $true
+    Assert-ExtraGitPackage -Expected $true -Label 'after-repair'
+
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveCommandShim')
+    Assert-Installed -ExpectCommandShim $false
+    Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove'
+
+    Invoke-InstallerAction 'repair'
+    Assert-Installed -ExpectCommandShim $false
+    Assert-ExtraGitPackage -Expected $true -Label 'after-repair-disabled'
+
+    Invoke-InstallerAction 'restore'
+    Assert-Installed -ExpectCommandShim $false
+    Assert-ExtraGitPackage -Expected $false -Label 'after-restore'
     Invoke-InstallerAction 'status'
 
-    Write-Result -Status 'ok' -Message 'Sandbox install/clean/restore test passed.'
+    Write-Result -Status 'ok' -Message 'Sandbox install/modify/repair/restore package preservation test passed.'
     Write-RunnerLog 'Sandbox test passed.'
 } catch {
     $message = $_.Exception.Message

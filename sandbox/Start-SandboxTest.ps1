@@ -66,7 +66,7 @@ function Sync-Payload {
         Remove-Item -LiteralPath $payloadAssets -Recurse -Force
     }
 
-    foreach ($name in @('WindowsZshInstaller.ps1', 'Install.cmd', 'Clean.cmd', 'Restore.cmd', 'README.md')) {
+    foreach ($name in @('WindowsZshInstaller.ps1', 'Install.cmd', 'Clean.cmd', 'Restore.cmd', 'Repair.cmd', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $ProjectRoot $name) -Destination (Join-Path $PayloadDir $name) -Force
     }
 

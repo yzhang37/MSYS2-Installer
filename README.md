@@ -7,6 +7,7 @@ This project installs a machine-wide MSYS2 + zsh environment for Windows.
 - `Install.cmd`
 - `Clean.cmd`
 - `Restore.cmd`
+- `Repair.cmd`
 
 Each command opens PowerShell with execution policy bypass for this script only.
 If administrator rights are required, the PowerShell script asks for UAC elevation.
@@ -50,6 +51,13 @@ integration. This wrapper owns the machine-wide Windows integration explicitly.
 
 `Clean.cmd` removes the machine-wide MSYS2 root. Packages later installed with
 `pacman`, such as `git`, `vim`, `make`, or `gcc`, are removed with that root.
+
+`Restore.cmd` is a full rebuild. It runs the equivalent of clean and then install,
+so it also removes packages later installed with `pacman`. Use it only when the
+machine-wide MSYS2 root should return to the initial installer-owned state.
+
+`Repair.cmd` refreshes Windows integration and machine-level defaults without
+deleting the MSYS2 root or user-installed `pacman` packages.
 
 ## Required C:\opt compatibility layout
 
@@ -115,7 +123,20 @@ installer UI.
 .\WindowsZshInstaller.ps1 install
 .\WindowsZshInstaller.ps1 clean
 .\WindowsZshInstaller.ps1 restore
+.\WindowsZshInstaller.ps1 repair
+.\WindowsZshInstaller.ps1 modify
 .\WindowsZshInstaller.ps1 status
+```
+
+Current action semantics:
+
+```text
+install  -> initial machine-wide MSYS2 + zsh setup
+clean    -> remove the installer-owned MSYS2 root and Windows entries
+restore  -> clean, then install again; this is a destructive factory reset
+repair   -> refresh Windows entries and defaults without deleting MSYS2 packages
+modify   -> change explicit optional feature selections
+status   -> inspect current state
 ```
 
 To also create the optional `zsh` command for `cmd.exe` and PowerShell:
@@ -123,14 +144,27 @@ To also create the optional `zsh` command for `cmd.exe` and PowerShell:
 ```powershell
 .\WindowsZshInstaller.ps1 install -AddCommandShim
 .\WindowsZshInstaller.ps1 restore -AddCommandShim
+.\WindowsZshInstaller.ps1 modify -AddCommandShim
 ```
+
+To remove the optional command shim later:
+
+```powershell
+.\WindowsZshInstaller.ps1 modify -RemoveCommandShim
+```
+
+`repair` does not change optional feature selections. If the command shim is
+already configured, `repair` refreshes it; if it is not configured, `repair`
+leaves it disabled.
 
 MSI mapping later:
 
 ```text
 Install   -> WindowsZshInstaller.ps1 install
 Uninstall -> WindowsZshInstaller.ps1 clean
-Repair    -> WindowsZshInstaller.ps1 restore
+Repair    -> WindowsZshInstaller.ps1 repair
+Modify    -> WindowsZshInstaller.ps1 modify
+Reset     -> WindowsZshInstaller.ps1 restore
 ```
 
-An MSI can expose `-AddCommandShim` as an optional checkbox.
+An MSI can expose `-AddCommandShim` / `-RemoveCommandShim` through a Modify page.

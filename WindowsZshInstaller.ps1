@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'clean', 'restore', 'status')]
+    [ValidateSet('install', 'clean', 'restore', 'repair', 'modify', 'status')]
     [string]$Action,
 
     [string]$LogPath,
@@ -9,7 +9,8 @@ param(
     [switch]$Quiet,
     [switch]$NoElevate,
     [switch]$PauseOnExit,
-    [switch]$AddCommandShim
+    [switch]$AddCommandShim,
+    [switch]$RemoveCommandShim
 )
 
 Set-StrictMode -Version 2.0
@@ -28,7 +29,7 @@ $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
 $Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.3'
+$Script:InstallerVersion = '0.1.5'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
@@ -299,6 +300,7 @@ function Restart-ElevatedIfNeeded {
     if ($Quiet) { $args += '-Quiet' }
     if ($PauseOnExit) { $args += '-PauseOnExit' }
     if ($AddCommandShim) { $args += '-AddCommandShim' }
+    if ($RemoveCommandShim) { $args += '-RemoveCommandShim' }
 
     $process = Start-Process -FilePath $powershell -ArgumentList $args -Verb RunAs -Wait -PassThru
     exit $process.ExitCode
@@ -762,6 +764,14 @@ function Remove-ZshShim {
     }
 }
 
+function Test-ZshShimConfigured {
+    if (Test-Path -LiteralPath $Script:ZshShimPath) {
+        return $true
+    }
+
+    return (Test-PathListContains -Entries @(Split-PathList (Get-MachinePathValue)) -Entry $Script:ShimRoot)
+}
+
 function Install-Msys2 {
     if (Test-Path -LiteralPath $Script:Msys2Root) {
         Stop-WithMessage "$Script:Msys2Root already exists. Use restore to rebuild it."
@@ -808,9 +818,28 @@ function Remove-Msys2 {
     Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:Msys2Root."
 }
 
+function Assert-Msys2Installed {
+    $requiredPaths = @(
+        $Script:Msys2Root,
+        (Join-Path $Script:Msys2Root 'msys2_shell.cmd'),
+        (Join-Path $Script:Msys2Root 'usr\bin\bash.exe'),
+        (Join-Path $Script:Msys2Root 'usr\bin\zsh.exe'),
+        (Join-Path $Script:Msys2Root 'etc\nsswitch.conf')
+    )
+
+    foreach ($path in $requiredPaths) {
+        if (-not (Test-Path -LiteralPath $path)) {
+            Stop-WithMessage "MSYS2 is not ready for repair. Missing: $path. Run install or restore first."
+        }
+    }
+}
+
 function Invoke-Install {
     Write-InstallerEvent -Type start -Phase 'install' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion install started."
     Restart-ElevatedIfNeeded
+    if ($RemoveCommandShim) {
+        Stop-WithMessage 'install does not accept -RemoveCommandShim.'
+    }
 
     Invoke-Step -Phase 'opt' -Percent 10 -Message 'Preparing C:\opt layout.' -Block { Ensure-OptLayout }
     Invoke-Step -Phase 'msys2' -Percent 30 -Message 'Installing MSYS2.' -Block { Install-Msys2 }
@@ -838,6 +867,49 @@ function Invoke-Clean {
     Write-InstallerEvent -Type complete -Phase 'clean' -Percent 100 -Message 'Clean completed.'
 }
 
+function Invoke-Repair {
+    Write-InstallerEvent -Type start -Phase 'repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion repair started."
+    Restart-ElevatedIfNeeded
+    if ($AddCommandShim -or $RemoveCommandShim) {
+        Stop-WithMessage 'repair does not change optional feature selections. Use modify -AddCommandShim or modify -RemoveCommandShim.'
+    }
+
+    Invoke-Step -Phase 'opt' -Percent 10 -Message 'Verifying C:\opt layout.' -Block { Ensure-OptLayout }
+    Invoke-Step -Phase 'config' -Percent 45 -Message 'Refreshing MSYS2 and zsh configuration.' -Block {
+        Assert-Msys2Installed
+        Set-DbHomeWindows
+        Set-GlobalZshDefaults
+    }
+    Invoke-Step -Phase 'shortcut' -Percent 75 -Message 'Recreating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }
+    if (Test-ZshShimConfigured) {
+        Invoke-Step -Phase 'path' -Percent 90 -Message 'Repairing existing optional command-line zsh shim.' -Block { New-ZshShim }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'path' -Percent -1 -Message 'Optional command-line zsh shim is not configured; leaving it disabled.'
+    }
+    Write-InstallerEvent -Type complete -Phase 'repair' -Percent 100 -Message 'Repair completed.'
+}
+
+function Invoke-Modify {
+    Write-InstallerEvent -Type start -Phase 'modify' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion modify started."
+    Restart-ElevatedIfNeeded
+
+    if ($AddCommandShim -and $RemoveCommandShim) {
+        Stop-WithMessage 'modify cannot use both -AddCommandShim and -RemoveCommandShim.'
+    }
+    if (-not $AddCommandShim -and -not $RemoveCommandShim) {
+        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim or -RemoveCommandShim.'
+    }
+
+    if ($AddCommandShim) {
+        Invoke-Step -Phase 'config' -Percent 30 -Message 'Checking MSYS2 before modifying optional features.' -Block { Assert-Msys2Installed }
+        Invoke-Step -Phase 'path' -Percent 70 -Message 'Creating optional command-line zsh shim.' -Block { New-ZshShim }
+    } else {
+        Invoke-Step -Phase 'path' -Percent 70 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
+    }
+
+    Write-InstallerEvent -Type complete -Phase 'modify' -Percent 100 -Message 'Modify completed.'
+}
+
 function Invoke-Status {
     Write-InstallerEvent -Type start -Phase 'status' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion status started."
 
@@ -856,6 +928,7 @@ function Invoke-Status {
         ProductName = $Script:ProductName
         InstallerVersion = $Script:InstallerVersion
         AddCommandShimRequested = [bool]$AddCommandShim
+        RemoveCommandShimRequested = [bool]$RemoveCommandShim
         OSArchitecture = $Script:OSArchitecture
         Msys2PayloadFile = $Script:Msys2PayloadFile
         Msys2Environment = $Script:Msys2Environment
@@ -896,10 +969,15 @@ try {
         'restore' {
             Write-InstallerEvent -Type start -Phase 'restore' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion restore started."
             Restart-ElevatedIfNeeded
+            if ($RemoveCommandShim) {
+                Stop-WithMessage 'restore does not accept -RemoveCommandShim.'
+            }
             Invoke-Clean
             Invoke-Install
             Write-InstallerEvent -Type complete -Phase 'restore' -Percent 100 -Message 'Restore completed.'
         }
+        'repair' { Invoke-Repair }
+        'modify' { Invoke-Modify }
         'status' { Invoke-Status }
     }
 
