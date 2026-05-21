@@ -16,6 +16,20 @@ Windows Zsh Installer owns:
 - optional `zsh.cmd` shim managed by this installer
 - clean, restore, repair, modify, and status operations
 
+Installation principle:
+
+- Windows application files belong under `Program Files`. The MSYS2 program
+  root should remain a machine-level application install under `Program Files`,
+  unless Windows itself provides a better official machine-level application
+  location.
+- `C:\opt` is a compatibility layer, not the primary installation root. It must
+  not become a workaround that silently moves Windows applications out of
+  `Program Files`.
+- Mutable runtime state must be separated from immutable application files.
+  Problems in `/tmp`, `/var`, shell caches, CA bundle generation, logs, and
+  pacman metadata should be solved by explicit state/cache/temp placement,
+  permissions, or supported configuration, not by abandoning `Program Files`.
+
 Windows Zsh Installer does not own:
 
 - per-user zsh files such as `~/.zshrc`, `~/.zsh`, or `~/.zsh_history`
@@ -58,6 +72,70 @@ entry points.
 - Package release zip under `out/`, with `out/` ignored by Git.
 - Commit the 0.1.5 repair/modify work after review.
 
+## Blocking Runtime State Separation Audit
+
+The current implementation proves that zsh can launch, but it does not yet prove
+that the runtime layout is safe. Treat this audit as blocking before calling the
+installer healthy.
+
+Known high-risk areas:
+
+- `C:\Program Files\MSYS2` is the real MSYS2 root today. This mixes immutable
+  program files with MSYS2 runtime state such as `/tmp`, `/var`, pacman metadata,
+  trust database output, shell caches, and first-run skeleton files.
+- `C:\opt\x86_64 -> Program Files` is only a compatibility facade. It does not
+  reliably hide spaces from Windows-native helpers that resolve their own real
+  executable path.
+- `/tmp` must not depend on ordinary users writing inside the machine install
+  root. zsh here-doc temp files, Oh My Zsh metadata writes, and other shell
+  operations need a user-writable temp location.
+- UCRT `ca-certificates` / `p11-kit extract` must be tested after install and
+  repair. A zero-byte or stale `ca-bundle.crt` makes UCRT `curl` and `git`
+  unusable.
+- Installer logs currently default to `logs\` beside the script. MSI packaging
+  must not rely on a writable install directory; logs should go to an explicit
+  mutable location such as `%ProgramData%` or a caller-supplied path.
+- The machine PATH shim directory under `C:\ProgramData\WindowsZshInstaller\bin`
+  contains executable command shims. Its ACL must be verified so normal users
+  cannot replace machine-level commands.
+- MSYS2 first-run behavior must be checked for per-installing-user state created
+  inside the machine root before `db_home: windows` is applied.
+
+Possible direction:
+
+- keep the real MSYS2 application root under `Program Files`
+- keep Windows integration machine-wide: All Users shortcut, optional machine
+  `zsh.cmd`, and future MSI registration
+- make user-writable runtime state explicit: `$HOME`, temp files, shell caches,
+  and logs should not silently fall back into the machine install tree
+- investigate supported ways to redirect or permission runtime-writable MSYS2
+  locations such as `/tmp`, package caches, trust database output, and shell
+  cache metadata without making ordinary users owners of application binaries
+
+Write-permission model:
+
+- Ordinary users may write only user/runtime state:
+  `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
+- Ordinary users must not be able to write program payload directories:
+  `/usr`, `/bin`, `/ucrt64/bin`, `/ucrt64/lib`, `/ucrt64/include`,
+  `/mingw64`, `/mingw32`, `/clang64`, or `/clangarm64`.
+- Ordinary users must not be able to replace machine shell defaults, package
+  hooks, package databases, command shims, DLLs, EXEs, or generated trust files.
+- Administrator / package-maintenance operations may write machine state:
+  `/etc`, `/etc/zsh`, `/etc/pacman.d`, `/etc/pacman.d/gnupg`,
+  `/var/lib/pacman`, `/var/cache/pacman`, `/var/log/pacman.log`,
+  `/ucrt64/etc/ssl/certs`, and `/ucrt64/etc/pki/ca-trust`.
+- Do not solve `/tmp` by granting broad write access to the MSYS2 root or to
+  `/usr`, `/ucrt64`, or package payload directories.
+- `pacman` should run only from an elevated maintenance context for the
+  machine-wide installation.
+- Configure `db_home: windows` before the first MSYS2 login/first-run command,
+  so the installing user's skeleton files do not get created under
+  `C:\Program Files\MSYS2\home`.
+- If a writable location stays inside the MSYS2 root, it must be narrowly scoped
+  and documented, with Sandbox tests proving normal users cannot modify program
+  binaries or command shims through it.
+
 ## MSI 0.2
 
 The MSI should call the same PowerShell logic instead of duplicating behavior.
@@ -84,6 +162,8 @@ MSI requirements:
 - hide the PowerShell window
 - write detailed MSI logs
 - consume JSONL progress if using a custom helper or bootstrapper
+- support MUI-ready resources for MSI UI, shell integrations, and shortcuts;
+  do not rely on one-off language string mappings
 - never map MSI Repair to `restore`
 - never use MSI Repair to change optional feature selections
 - preserve user HOME files
@@ -166,6 +246,17 @@ Minimum Sandbox checks:
 - `clean` removes MSYS2 and Windows entries but keeps `C:\opt`
 - Start Menu entry opens zsh for a fresh Windows user
 - HOME resolves to the Windows user profile
+- `/tmp` or the configured zsh temp prefix is writable by a normal user
+- Oh My Zsh or an equivalent compinit cache probe does not rebuild every launch
+- UCRT `curl` can access HTTPS after install
+- UCRT `git` can access HTTPS after installing Git with pacman
+- UCRT `ca-bundle.crt` exists and is non-empty after install/repair
+- `p11-kit extract` either succeeds or is explicitly not part of the supported
+  runtime path
+- no installing-user home/cache files remain inside the machine MSYS2 root
+- installer logs can be written when the script is installed in a read-only
+  program directory
+- `C:\ProgramData\WindowsZshInstaller\bin` is not writable by normal users
 
 Future checks:
 

@@ -1,7 +1,9 @@
 out/
+outside/
 logs/
 sandbox/logs/
 sandbox/payload/
+sandbox/git-openssl-payload/
 sandbox/manual-payload/
 sandbox/uac-payload/installer/
 sandbox/*.generated.wsb
