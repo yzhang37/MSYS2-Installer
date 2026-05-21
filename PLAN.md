@@ -14,6 +14,8 @@ Windows Zsh Installer owns:
 - machine-level zsh defaults
 - All Users `Zsh Prompt.lnk`
 - optional `zsh.cmd` shim managed by this installer
+- optional Windows Terminal profile integration managed as a shell integration,
+  not as a hard dependency
 - clean, restore, repair, modify, and status operations
 
 Installation principle:
@@ -33,6 +35,7 @@ Installation principle:
 Windows Zsh Installer does not own:
 
 - per-user zsh files such as `~/.zshrc`, `~/.zsh`, or `~/.zsh_history`
+- arbitrary user-authored Windows Terminal profiles
 - packages users later install with `pacman`
 - Git, Node, Python, build tools, or Unix utilities as first-class Windows apps
 - long-running background services
@@ -75,6 +78,9 @@ entry points.
 - Keep `Install.cmd`, `Clean.cmd`, `Restore.cmd`, and `Repair.cmd`.
 - Keep `restore` as an explicit reset-to-initial-state operation.
 - Keep `repair` non-destructive.
+- Keep Windows Terminal support optional. The script may prepare the profile
+  fragment once the feature is implemented, but zsh must remain launchable
+  without Windows Terminal.
 - Add an installed-version marker so `status` can distinguish script version
   from installed machine state.
 - Re-run manual Sandbox testing after each behavioral change.
@@ -218,6 +224,7 @@ MSI UI options:
 
 - required notice for the `C:\opt` compatibility layout
 - optional "Add zsh command to cmd.exe and PowerShell PATH"
+- optional "Add Windows Terminal profile"
 - optional Windows Explorer integration, if implemented
 - optional `.sh` file association, if implemented
 
@@ -232,6 +239,8 @@ MSI requirements:
 - never use MSI Repair to change optional feature selections
 - preserve user HOME files
 - leave `C:\opt` in place on uninstall
+- keep Windows Terminal integration optional and non-fatal. MSI must succeed on
+  machines where Windows Terminal is not installed.
 
 ## Windows Integrations
 
@@ -247,6 +256,32 @@ Design notes:
 - Do not put full MSYS2 `usr\bin`, `ucrt64\bin`, or similar directories into the
   machine PATH by default.
 - The current product-owned shim is `zsh.cmd` only.
+- Windows Terminal support should use an official JSON fragment instead of
+  directly rewriting every user's `settings.json` as the primary path.
+- Machine-level Windows Terminal fragment location:
+  `C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`.
+- Current-user Windows Terminal fragment location, if a future user-only install
+  mode exists:
+  `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`.
+- The Windows Terminal profile should use a stable GUID generated with Windows
+  Terminal's documented UUIDv5 fragment rule, using the Windows Terminal
+  fragment namespace, an application namespace for `WindowsZshInstaller`, and
+  profile name `Zsh Prompt`.
+- Fragment command line should launch the same MSYS2 entry point as the Start
+  Menu shortcut:
+  `C:\opt\x86_64\MSYS2\msys2_shell.cmd -defterm -here -no-start -use-full-path -ucrt64 -shell zsh`.
+- Windows Terminal fragments are declarative. They add/update the installer
+  profile for users who have Windows Terminal, and they are harmless for users
+  who do not have it.
+- Do not treat a missing Windows Terminal install as an installer error.
+- Per-user Windows Terminal `settings.json` migration is separate from fragment
+  creation. Only touch `settings.json` when a known old `Zsh Prompt` profile is
+  detected, such as a profile whose command line points at `MSYS2\msys2_shell.cmd`
+  with `-shell zsh` but lacks required launcher flags like `-use-full-path`.
+- Because MSI runs elevated or as SYSTEM, per-user Windows Terminal migration
+  should be done by user-context repair, for example through Active Setup or a
+  future first-run helper. The user-context migration must skip missing Windows
+  Terminal settings and must not rewrite unrelated profiles.
 - Do not add tool-specific shims such as `git.cmd` to the current product
   roadmap. Advanced users can configure absolute tool paths or maintain their
   own shims.
@@ -309,6 +344,12 @@ Minimum Sandbox checks:
 - `restore` removes pacman-installed packages
 - `clean` removes MSYS2 and Windows entries but keeps `C:\opt`
 - Start Menu entry opens zsh for a fresh Windows user
+- optional Windows Terminal fragment appears as `Zsh Prompt` when Windows
+  Terminal is installed
+- installing without Windows Terminal does not fail
+- existing stale user Windows Terminal profile that launches `msys2_shell.cmd`
+  without `-use-full-path` is migrated by user-context repair
+- unrelated user Windows Terminal profiles remain unchanged
 - HOME resolves to the Windows user profile
 - `/tmp` or the configured zsh temp prefix is writable by a normal user
 - Oh My Zsh or an equivalent compinit cache probe does not rebuild every launch

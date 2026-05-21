@@ -1,0 +1,59 @@
+# Agent Notes
+
+This repository builds a small Windows installer wrapper for a machine-wide
+MSYS2 + zsh prompt. Keep the product narrow.
+
+## Core Constraints
+
+- MSYS2 program files belong under `C:\Program Files\MSYS2`.
+- `C:\opt` is only a compatibility facade:
+  `C:\opt\x86_64 -> Program Files` and `C:\opt\i386 -> Program Files (x86)`.
+- Do not move the real application root out of `Program Files` to work around
+  Unix path assumptions.
+- Separate mutable runtime state from immutable program files. `$HOME`, `/tmp`,
+  `/var/tmp`, `/dev/shm`, and `/dev/mqueue` must be user-writable without
+  granting ordinary users write access to application payload directories.
+- Do not add full MSYS2 directories to the machine PATH.
+- The only current product-owned command shim is optional `zsh.cmd`.
+- Do not install Git, Node, Python, build tools, or other package-manager
+  payloads by default.
+
+## Action Semantics
+
+- `install`: initial machine-wide setup.
+- `clean`: remove installer-owned machine state.
+- `restore`: clean and reinstall; destructive for pacman-installed packages.
+- `repair`: refresh installer-owned integration without deleting packages and
+  without changing optional feature selections.
+- `modify`: change explicit optional feature selections.
+- `status`: inspect current state.
+
+Do not map MSI Repair to `restore`.
+
+## Windows Terminal Policy
+
+Windows Terminal support is optional. The installer must still work on machines
+without Windows Terminal.
+
+Preferred integration:
+
+- machine-wide profile fragment:
+  `C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`
+- command line:
+  `C:\opt\x86_64\MSYS2\msys2_shell.cmd -defterm -here -no-start -use-full-path -ucrt64 -shell zsh`
+- stable GUID generated with Windows Terminal's documented UUIDv5 fragment
+  namespace rule, using app name `WindowsZshInstaller` and profile name
+  `Zsh Prompt`
+
+Avoid rewriting user `settings.json` as the primary installation method. A
+user-context migration may repair a clearly recognized old `Zsh Prompt` profile,
+but it must skip unrelated profiles and must tolerate missing Windows Terminal.
+
+MSI should expose Windows Terminal support as an optional component, similar to
+the optional command shim.
+
+## Documentation Discipline
+
+Keep trial-and-error notes in `EXPERIMENTS.md`. Failed attempts matter because
+many project decisions are about Windows/MSYS2 boundary behavior rather than
+pure code structure.

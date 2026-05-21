@@ -438,3 +438,70 @@ Decision:
 - Add `-use-full-path` to the installer-created Zsh shortcut and optional
   `zsh.cmd` shim, so Git for Windows and other normal Windows PATH tools can be
   found inside zsh.
+
+## 2026-05-21 - Stale Windows Terminal Profile After Launcher Fix
+
+Observation:
+
+- The All Users `Zsh Prompt.lnk` and optional `zsh.cmd` were updated to include
+  `-use-full-path`.
+- Launching through the user's existing Windows Terminal profile still printed:
+
+```text
+/c/Users/lacus/.oh-my-zsh/tools/check_for_upgrade.sh:31: command not found: git
+```
+
+Diagnosis:
+
+- The running Windows Terminal tab was not using the Start Menu shortcut or
+  `zsh.cmd`.
+- Its process command line was an older hand-written profile:
+
+```text
+C:\WINDOWS\system32\cmd.exe /c C:/opt/x86_64/MSYS2/msys2_shell.cmd -defterm -here -no-start -ucrt64 -shell zsh
+```
+
+- That command line lacked `-use-full-path`, so Git for Windows on the Windows
+  PATH was not visible inside zsh.
+
+Rejected approach:
+
+- Do not make the installer primarily rewrite every user's Windows Terminal
+  `settings.json`. Windows Terminal settings are user-owned JSONC files, often
+  with comments, formatting, and unrelated profiles. A machine installer should
+  not broadly rewrite them as its normal path.
+
+Better approach found:
+
+- Windows Terminal has an official JSON fragment mechanism for application
+  installers.
+- Machine-wide web/MSI installers can place fragments under:
+
+```text
+C:\ProgramData\Microsoft\Windows Terminal\Fragments\{app-name}\{file-name}.json
+```
+
+- Current-user installs can place fragments under:
+
+```text
+%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\{app-name}\{file-name}.json
+```
+
+Decision:
+
+- Treat Windows Terminal profile support as an optional shell integration.
+- Use a ProgramData fragment for the machine-wide MSI feature.
+- Generate the profile GUID with Windows Terminal's documented UUIDv5 fragment
+  rule rather than a random one-off GUID.
+- Keep Windows Terminal missing/non-installed as a non-error condition.
+- Use user-context migration only for clearly recognized stale `Zsh Prompt`
+  profiles that point to `MSYS2\msys2_shell.cmd` and are missing required flags
+  such as `-use-full-path`.
+- For MSI, run that per-user migration through Active Setup or an equivalent
+  user-context first-run repair, because SYSTEM cannot safely mutate every
+  user's Windows Terminal settings.
+
+Reference:
+
+- Microsoft Learn: Windows Terminal JSON fragment extensions
+  https://learn.microsoft.com/en-us/windows/terminal/json-fragment-extensions

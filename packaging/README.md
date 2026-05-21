@@ -61,6 +61,31 @@ Enable zsh command  -> WindowsZshInstaller.ps1 modify -Quiet -AddCommandShim
 Disable zsh command -> WindowsZshInstaller.ps1 modify -Quiet -RemoveCommandShim
 ```
 
+Windows Terminal profile support should also be an optional MSI feature. It
+should not be a hard prerequisite and should not make install fail on systems
+where Windows Terminal is absent.
+
+Preferred machine-wide implementation:
+
+```text
+C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json
+```
+
+The fragment should declare a `Zsh Prompt` profile that launches:
+
+```text
+C:\opt\x86_64\MSYS2\msys2_shell.cmd -defterm -here -no-start -use-full-path -ucrt64 -shell zsh
+```
+
+Use Windows Terminal's documented UUIDv5 fragment GUID rule for the profile ID.
+Do not use a random GUID that changes between builds.
+
+MSI running as SYSTEM should not directly rewrite every user's Windows Terminal
+`settings.json`. For users with older manually-created profiles, use Active
+Setup or a comparable user-context repair step to migrate only clearly
+identified stale `Zsh Prompt` profiles. If Windows Terminal settings are
+missing, skip migration.
+
 Uninstall always calls `clean` and removes the shim if it exists.
 
 MSI Repair should be non-destructive. It should recreate `Zsh Prompt.lnk`,
@@ -76,6 +101,10 @@ not removed during uninstall.
 The MSI should hide the PowerShell window and send detailed output to the MSI
 log. The script already emits JSONL progress events that a custom action or
 helper can consume.
+
+MSI UI, shell integration names, shortcut text, and Windows Terminal profile
+metadata should be MUI-ready. Do not bake a one-off language mapping into custom
+actions.
 
 ## Stage 4: Rich installer UI
 

@@ -48,6 +48,21 @@ The Zsh launcher uses MSYS2's `-use-full-path` mode. This lets zsh see normal
 Windows command-line tools that are already on the Windows PATH, such as Git for
 Windows, while still keeping the MSYS2 directories out of the machine PATH.
 
+Windows Terminal support is optional. The core installer creates a normal Start
+Menu shortcut and does not require Windows Terminal to exist. The planned MSI
+integration should add a Windows Terminal profile through the official
+machine-wide fragment location:
+
+```text
+C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json
+```
+
+That profile is harmless on machines without Windows Terminal. If Windows
+Terminal is installed later, it can discover the fragment then. Existing
+hand-written user profiles are not the primary configuration surface; only a
+clearly recognized old `Zsh Prompt` profile should be migrated by a user-context
+repair step.
+
 The script uses the official MSYS2 base self-extracting archive, not the GUI
 installer. The base archive contains the MSYS2 files only and does not create
 per-user Start Menu entries, a registry uninstall entry, or other Windows shell
@@ -197,3 +212,6 @@ Reset     -> WindowsZshInstaller.ps1 restore
 ```
 
 An MSI can expose `-AddCommandShim` / `-RemoveCommandShim` through a Modify page.
+Windows Terminal profile support should also be exposed as an optional MSI
+feature. It should be implemented with a ProgramData fragment, not by requiring
+Windows Terminal or rewriting every user's settings file.
