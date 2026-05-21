@@ -29,7 +29,7 @@ $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
 $Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.6'
+$Script:InstallerVersion = '0.1.7'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
@@ -763,7 +763,7 @@ function New-ZshShortcut {
     $wsh = New-Object -ComObject WScript.Shell
     $shortcut = $wsh.CreateShortcut($Script:ShortcutPath)
     $shortcut.TargetPath = $targetPath
-    $shortcut.Arguments = "-defterm -here -no-start -$Script:Msys2Environment -shell zsh"
+    $shortcut.Arguments = "-defterm -here -no-start -use-full-path -$Script:Msys2Environment -shell zsh"
     $shortcut.WorkingDirectory = '%USERPROFILE%'
     if ($iconPath) {
         $shortcut.IconLocation = "$iconPath,0"
@@ -797,7 +797,7 @@ function New-ZshShim {
         '  echo Missing MSYS2 launcher: "%MSYS2_ROOT%\msys2_shell.cmd" 1>&2',
         '  exit /b 1',
         ')',
-        ('call "%MSYS2_ROOT%\msys2_shell.cmd" -defterm -here -no-start -{0} -shell zsh %*' -f $Script:Msys2Environment),
+        ('call "%MSYS2_ROOT%\msys2_shell.cmd" -defterm -here -no-start -use-full-path -{0} -shell zsh %*' -f $Script:Msys2Environment),
         'exit /b %ERRORLEVEL%',
         ''
     )

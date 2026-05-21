@@ -408,3 +408,33 @@ Conclusion:
   `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
 - Program payload and pacman database paths remained protected from a standard
   user in the Sandbox test.
+
+## 2026-05-21 - Windows PATH Inheritance After Restore
+
+Observation:
+
+- After a physical-machine `restore`, Oh My Zsh startup became fast on the
+  second launch, confirming the temp/cache fix.
+- Oh My Zsh then printed:
+
+```text
+/c/Users/lacus/.oh-my-zsh/tools/check_for_upgrade.sh:31: command not found: git
+```
+
+Cause:
+
+- `restore` removed pacman-installed packages from the MSYS2 root, including
+  the previous MSYS2 `git`.
+- Git for Windows was still installed and present on the Windows machine PATH
+  through `C:\Program Files\Git\cmd`.
+- The installer-created shortcut and `zsh.cmd` did not include
+  `msys2_shell.cmd -use-full-path`, so Windows PATH tools were not visible
+  inside zsh.
+
+Decision:
+
+- Do not install a second Git through pacman by default.
+- Keep MSYS2 directories out of the machine PATH.
+- Add `-use-full-path` to the installer-created Zsh shortcut and optional
+  `zsh.cmd` shim, so Git for Windows and other normal Windows PATH tools can be
+  found inside zsh.

@@ -47,6 +47,8 @@ Windows Zsh Installer does not own:
 - Create All Users `Zsh Prompt.lnk`.
 - Keep Windows Terminal optional; launcher works through normal console hosting.
 - Avoid adding full MSYS2 directories to the machine PATH.
+- Launch zsh with MSYS2 `-use-full-path` so Windows PATH tools such as Git for
+  Windows are available inside zsh without exposing all MSYS2 commands globally.
 - Add optional `zsh.cmd` shim through `-AddCommandShim`.
 - Add `install`, `clean`, `restore`, `repair`, and `status`.
 - Add `modify` for explicit optional feature changes.

@@ -44,6 +44,10 @@ The full MSYS2 `usr\bin` directory is intentionally not added to PATH, because
 it contains tools such as `find.exe` and `sort.exe` whose names collide with
 Windows tools.
 
+The Zsh launcher uses MSYS2's `-use-full-path` mode. This lets zsh see normal
+Windows command-line tools that are already on the Windows PATH, such as Git for
+Windows, while still keeping the MSYS2 directories out of the machine PATH.
+
 The script uses the official MSYS2 base self-extracting archive, not the GUI
 installer. The base archive contains the MSYS2 files only and does not create
 per-user Start Menu entries, a registry uninstall entry, or other Windows shell
