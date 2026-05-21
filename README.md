@@ -101,11 +101,36 @@ The installer does not create or remove per-user zsh files:
 MSYS2 is configured with `db_home: windows`, so each Windows user gets their own
 home directory automatically.
 
+## Runtime state
+
+The MSYS2 application payload stays under:
+
+```text
+C:\Program Files\MSYS2
+```
+
+User-writable runtime state is redirected away from that machine application
+root:
+
+```text
+$HOME       -> C:\Users\<user>
+/tmp        -> current user's %TEMP%
+/var/tmp    -> current user's %TEMP%
+/dev/shm    -> current user's %TEMP%
+/dev/mqueue -> current user's %TEMP%
+```
+
+The installer writes these MSYS2 mounts with `usertemp` before the first MSYS2
+login/first-run command. Ordinary users can write runtime temp locations, but
+cannot write program payload directories such as `/usr/bin`, `/ucrt64/bin`, or
+`/var/lib/pacman`.
+
 ## Default zsh behavior
 
 The installer writes a machine-level `/etc/zsh/zshrc` inside the MSYS2 root.
-It provides a default prompt, history settings, and completion setup. A user's
-own `~/.zshrc` runs after this file and can override it.
+It provides writable temp defaults, a default prompt, history settings, and
+completion setup. A user's own `~/.zshrc` runs after this file and can override
+it.
 
 ## Logging and future MSI UI
 

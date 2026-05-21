@@ -29,7 +29,7 @@ $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
 $Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.5'
+$Script:InstallerVersion = '0.1.6'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
@@ -653,6 +653,66 @@ function Set-DbHomeWindows {
     Write-InstallerEvent -Type log -Phase 'config' -Percent -1 -Message 'Configured db_home: windows.'
 }
 
+function Set-UserRuntimeMounts {
+    $fstabPath = Join-Path $Script:Msys2Root 'etc\fstab'
+    if (-not (Test-Path -LiteralPath $fstabPath)) {
+        Stop-WithMessage "Missing fstab: $fstabPath."
+    }
+
+    foreach ($relativePath in @('tmp', 'var\tmp', 'dev\shm', 'dev\mqueue')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Script:Msys2Root $relativePath) | Out-Null
+    }
+
+    $beginMarker = '# BEGIN Windows Zsh Installer runtime mounts'
+    $endMarker = '# END Windows Zsh Installer runtime mounts'
+    $managedBlock = @(
+        $beginMarker,
+        '# Keep user-writable runtime state out of the machine application root.',
+        'none /tmp usertemp binary,posix=0,noacl 0 0',
+        'none /var/tmp usertemp binary,posix=0,noacl 0 0',
+        'none /dev/shm usertemp binary,posix=0,noacl 0 0',
+        'none /dev/mqueue usertemp binary,posix=0,noacl 0 0',
+        $endMarker
+    )
+
+    $existingLines = [System.Collections.Generic.List[string]]::new()
+    $existingLines.AddRange([System.IO.File]::ReadAllLines($fstabPath))
+
+    $keptLines = [System.Collections.Generic.List[string]]::new()
+    $insideManagedBlock = $false
+    foreach ($line in $existingLines) {
+        if ($line -eq $beginMarker) {
+            $insideManagedBlock = $true
+            continue
+        }
+        if ($line -eq $endMarker) {
+            $insideManagedBlock = $false
+            continue
+        }
+        if (-not $insideManagedBlock) {
+            $keptLines.Add($line)
+        }
+    }
+
+    while ($keptLines.Count -gt 0) {
+        $lastIndex = $keptLines.Count - 1
+        if (-not [string]::IsNullOrWhiteSpace($keptLines[$lastIndex])) {
+            break
+        }
+        $keptLines.RemoveAt($lastIndex)
+    }
+
+    if ($keptLines.Count -gt 0) {
+        $keptLines.Add('')
+    }
+    foreach ($line in $managedBlock) {
+        $keptLines.Add($line)
+    }
+
+    [System.IO.File]::WriteAllLines($fstabPath, $keptLines, $Script:Utf8NoBom)
+    Write-InstallerEvent -Type log -Phase 'config' -Percent -1 -Message 'Configured user-writable runtime mounts.'
+}
+
 function Set-GlobalZshDefaults {
     $zshDir = Join-Path $Script:Msys2Root 'etc\zsh'
     $zshrcPath = Join-Path $zshDir 'zshrc'
@@ -661,6 +721,9 @@ function Set-GlobalZshDefaults {
     $content = @(
         '# Managed by Windows Zsh Installer.',
         '# Machine-level defaults only. Per-user ~/.zshrc can override these settings.',
+        '',
+        'export TMPDIR="${TMPDIR:-/tmp}"',
+        'export TMPPREFIX="${TMPPREFIX:-/tmp/zsh}"',
         '',
         'if [[ -o interactive ]]; then',
         '  autoload -Uz compinit',
@@ -800,6 +863,8 @@ function Install-Msys2 {
         Stop-WithMessage "MSYS2 bash was not found after installation: $bash."
     }
 
+    Set-DbHomeWindows
+    Set-UserRuntimeMounts
     Invoke-LoggedProcess -FilePath $bash -Arguments @('--login', '-c', 'exit') -Phase 'msys2'
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -Syuu --noconfirm') -Phase 'packages'
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -Syuu --noconfirm') -Phase 'packages'
@@ -824,7 +889,8 @@ function Assert-Msys2Installed {
         (Join-Path $Script:Msys2Root 'msys2_shell.cmd'),
         (Join-Path $Script:Msys2Root 'usr\bin\bash.exe'),
         (Join-Path $Script:Msys2Root 'usr\bin\zsh.exe'),
-        (Join-Path $Script:Msys2Root 'etc\nsswitch.conf')
+        (Join-Path $Script:Msys2Root 'etc\nsswitch.conf'),
+        (Join-Path $Script:Msys2Root 'etc\fstab')
     )
 
     foreach ($path in $requiredPaths) {
@@ -845,6 +911,7 @@ function Invoke-Install {
     Invoke-Step -Phase 'msys2' -Percent 30 -Message 'Installing MSYS2.' -Block { Install-Msys2 }
     Invoke-Step -Phase 'config' -Percent 75 -Message 'Configuring MSYS2 and zsh.' -Block {
         Set-DbHomeWindows
+        Set-UserRuntimeMounts
         Set-GlobalZshDefaults
     }
     Invoke-Step -Phase 'shortcut' -Percent 90 -Message 'Creating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }
@@ -878,6 +945,7 @@ function Invoke-Repair {
     Invoke-Step -Phase 'config' -Percent 45 -Message 'Refreshing MSYS2 and zsh configuration.' -Block {
         Assert-Msys2Installed
         Set-DbHomeWindows
+        Set-UserRuntimeMounts
         Set-GlobalZshDefaults
     }
     Invoke-Step -Phase 'shortcut' -Percent 75 -Message 'Recreating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }

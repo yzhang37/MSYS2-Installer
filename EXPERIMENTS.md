@@ -346,10 +346,65 @@ export TMPPREFIX="${TMPPREFIX:-/tmp/zsh}"
 
 ### Follow-up Work
 
-- Implement the fstab runtime mounts in `WindowsZshInstaller.ps1`.
-- Move `db_home: windows` setup before the first MSYS2 first-run command.
-- Add zsh `TMPDIR` and `TMPPREFIX` defaults.
 - Add Sandbox checks for `/ucrt64/etc/ssl/certs/ca-bundle.crt` after install
   and repair.
 - Add ACL checks for the machine shim directory:
   `C:\ProgramData\WindowsZshInstaller\bin`.
+
+## 2026-05-21 - Product Verification After Installer Fix
+
+After the runtime-state experiment, `WindowsZshInstaller.ps1` version 0.1.6 was
+updated to:
+
+- write `db_home: windows` before the first MSYS2 first-run/login command
+- write `/etc/fstab` runtime `usertemp` mounts before the first MSYS2
+  first-run/login command
+- write MSYS2 config files with UTF-8 no BOM
+- set machine zsh defaults for `TMPDIR=/tmp` and `TMPPREFIX=/tmp/zsh`
+
+The Sandbox payload was changed from an experiment that manually appended
+`/etc/fstab` entries into a product verification that only runs the installer
+and inspects the installed result.
+
+Installed mount result:
+
+```text
+C:/Users/WDAGUtilityAccount/AppData/Local/Temp on /dev/mqueue type ntfs (binary,noacl,posix=0,usertemp)
+C:/Users/WDAGUtilityAccount/AppData/Local/Temp on /dev/shm type ntfs (binary,noacl,posix=0,usertemp)
+C:/Users/WDAGUtilityAccount/AppData/Local/Temp on /var/tmp type ntfs (binary,noacl,posix=0,usertemp)
+C:/Users/WDAGUtilityAccount/AppData/Local/Temp on /tmp type ntfs (binary,noacl,posix=0,usertemp)
+```
+
+Installed path result:
+
+```text
+/tmp        -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/var/tmp    -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/dev/shm    -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/dev/mqueue -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+```
+
+The installer no longer created an installing-user skeleton directory under
+`C:\Program Files\MSYS2\home` during first-run.
+
+Standard-user result after install:
+
+```text
+HOME=/c/Users/RuntimeUser
+HOME writable
+/tmp writable
+/var/tmp writable
+/dev/shm writable
+/dev/mqueue writable
+/usr/bin not-writable
+/ucrt64/bin not-writable
+/var/lib/pacman not-writable
+zsh-heredoc-ok
+```
+
+Conclusion:
+
+- The install script now implements the runtime-state separation plan for
+  `$HOME`, `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
+- Program payload and pacman database paths remained protected from a standard
+  user in the Sandbox test.

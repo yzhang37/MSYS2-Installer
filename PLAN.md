@@ -54,8 +54,15 @@ Windows Zsh Installer does not own:
 - Define destructive `restore` separately from non-destructive `repair`.
 - Define `modify` separately from `repair`; repair must not change optional
   feature selections.
+- Configure `db_home: windows` before MSYS2 first-run.
+- Redirect `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue` with `usertemp`
+  before MSYS2 first-run.
+- Add machine zsh temp defaults for `TMPDIR` and `TMPPREFIX`.
 - Verify in Windows Sandbox that `repair` preserves a pacman-installed package
   and `restore` removes it. Git is used only as the test fixture.
+- Verify in Windows Sandbox that the installer-owned runtime mounts keep
+  ordinary-user temp writes out of `C:\Program Files\MSYS2` while preserving
+  program directory protections.
 - Commit initial 0.1.3 version to Git.
 
 ## Current MVP 0.1.x
@@ -177,6 +184,19 @@ Sandbox result, 2026-05-21:
 - Test scripts must write MSYS2 config files as UTF-8 without BOM or ASCII.
   PowerShell 5 `Set-Content -Encoding UTF8` adds a BOM and can break MSYS2
   config parsing such as `/etc/fstab`.
+
+Implementation result, 2026-05-21:
+
+- Version 0.1.6 configures `db_home: windows` and runtime `usertemp` mounts
+  before the first MSYS2 login/first-run command.
+- Sandbox product verification showed `/home` no longer gets an installing-user
+  skeleton directory before `db_home: windows`.
+- Sandbox product verification showed `/tmp`, `/var/tmp`, `/dev/shm`, and
+  `/dev/mqueue` are mounted to the current user's `%TEMP%` immediately after
+  install.
+- Sandbox product verification showed a standard user can write `$HOME` and the
+  runtime temp mounts, still cannot write `/usr/bin`, `/ucrt64/bin`, or
+  `/var/lib/pacman`, and `zsh` here-doc temp creation succeeds.
 
 ## MSI 0.2
 
