@@ -4,6 +4,7 @@ logs/
 sandbox/logs/
 sandbox/payload/
 sandbox/git-openssl-payload/
+sandbox/runtime-state-payload/
 sandbox/manual-payload/
 sandbox/uac-payload/installer/
 sandbox/*.generated.wsb

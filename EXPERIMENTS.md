@@ -1,0 +1,355 @@
+# Experiment Log
+
+This file keeps failed attempts, debugging notes, and final observations. Do not
+collapse it into only the successful path. The failed paths are part of the
+design record.
+
+## 2026-05-21 - Runtime State Separation In Windows Sandbox
+
+Goal:
+
+- Keep the MSYS2 application payload under `C:\Program Files\MSYS2`.
+- Move user-writable runtime state away from the machine install tree.
+- Prove ordinary users can write runtime paths but cannot replace program files
+  or package-manager state.
+
+Target runtime layout:
+
+```text
+$HOME       -> C:\Users\<user>
+/tmp        -> current user's %TEMP%
+/var/tmp    -> current user's %TEMP% or /tmp
+/dev/shm    -> user runtime temp
+/dev/mqueue -> user runtime temp
+```
+
+### Sandbox Harness
+
+The runtime-state test used a Windows Sandbox payload under:
+
+```text
+sandbox/runtime-state-payload/
+```
+
+That payload is intentionally ignored by Git. It contains generated test
+scripts, copied installer files, and logs. The durable record is this file.
+
+The final harness used:
+
+- a `.wsb` file that maps the payload directory into the Sandbox
+- `SandboxBootstrap.cmd`
+- `schtasks.exe` to decouple the long installer run from `LogonCommand`
+- `RuntimeStateTest.ps1`
+- a standard local user named `RuntimeUser`
+
+### Trial 1 - Direct User Creation With `net user`
+
+Attempt:
+
+- Run a PowerShell test script from `LogonCommand`.
+- Create or update the standard test user with `net.exe user`.
+
+Failure:
+
+```text
+The user name could not be found.
+```
+
+Cause:
+
+- The script used `$ErrorActionPreference = 'Stop'`.
+- `net user RuntimeUser` wrote an error for the missing user.
+- The missing-user check was intended, but stderr behavior stopped the script
+  before the user could be created.
+
+Fix:
+
+- Use PowerShell local-user APIs instead:
+  `Get-LocalUser`, `New-LocalUser`, `Set-LocalUser`, `Enable-LocalUser`.
+- Use built-in group SIDs instead of localized group names:
+  `S-1-5-32-545` for Users and `S-1-5-32-544` for Administrators.
+
+Result:
+
+- The standard user was created reliably in Windows Sandbox.
+
+### Trial 2 - Closing Sandbox The Wrong Way
+
+Attempt:
+
+- Stop `WindowsSandboxRemoteSession`, then inspect or kill remaining `vmwp` and
+  `vmmemWindowsSandbox` processes.
+
+Failure:
+
+```text
+Access is denied
+```
+
+Cause:
+
+- `vmwp` and `vmmemWindowsSandbox` are owned by the Host Compute Service /
+  virtualization stack.
+- Killing those processes directly is the wrong control surface.
+- It can also leave confusing partial Sandbox state during repeated tests.
+
+Fix:
+
+- Close the `WindowsSandboxRemoteSession` window normally.
+- Confirm the Windows Sandbox close dialog by invoking the `Confirm` button
+  through UI Automation when needed.
+
+Result:
+
+- Sandbox exits cleanly and all Sandbox-related processes disappear.
+
+### Trial 3 - `LogonCommand` Was Too Fragile For Long Work
+
+Attempt:
+
+- Have the `.wsb` `LogonCommand` directly run the full test script.
+
+Failure:
+
+- Some reruns produced no runner log.
+- During one host-side wait, the runner pipe closed before the process returned.
+
+Cause:
+
+- A long-running install/download/update flow is a poor direct payload for
+  `LogonCommand`.
+- It is hard to distinguish "Sandbox did not start", "mapped folder is not
+  ready", and "long task is still running".
+
+Fix:
+
+- Add `SandboxBootstrap.cmd`.
+- Bootstrap waits for the mapped payload directory.
+- Bootstrap registers and immediately runs a scheduled task:
+
+```text
+schtasks /Create /TN WindowsZshRuntimeStateTest /SC ONLOGON ...
+schtasks /Run /TN WindowsZshRuntimeStateTest
+```
+
+Result:
+
+- The test flow consistently reached the installer and later validation steps.
+
+### Trial 4 - Inline `bash -lc` Quoting Broke The Test
+
+Attempt:
+
+- Run mount and path checks through inline commands such as:
+
+```text
+bash.exe -lc 'mount; for p in ...; do printf "%s -> " "$p"; cygpath -w "$p"; done'
+```
+
+Failure:
+
+```text
+->: -c: line 2: syntax error: unexpected end of file in `for'
+```
+
+Cause:
+
+- The command passed through PowerShell, Win32 argv parsing, and `bash -lc`.
+- The inline script contained multiple nested quoting layers.
+- The test failed because of the harness, not because of MSYS2 mount behavior.
+
+Fix:
+
+- Write temporary `.sh` files with UTF-8 no BOM.
+- Run `bash.exe C:\RuntimeStateTest\<check>.sh` instead of a large inline
+  command.
+
+Result:
+
+- The mount checks executed correctly.
+
+### Trial 5 - Non-login Bash Had A Minimal PATH
+
+Attempt:
+
+- Run generated `.sh` files through non-login `bash.exe`.
+
+Failure:
+
+```text
+mount: command not found
+```
+
+Cause:
+
+- The test intentionally avoided login shell state.
+- Without login initialization, the shell did not have the expected MSYS2 PATH.
+
+Fix:
+
+- Add an explicit test PATH at the top of generated scripts:
+
+```sh
+export PATH=/usr/bin:/bin:/ucrt64/bin:$PATH
+```
+
+Result:
+
+- `mount`, `cygpath`, `touch`, `rm`, and `zsh` resolved during the tests.
+
+### Trial 6 - PowerShell 5 UTF-8 BOM Broke `/etc/fstab`
+
+Attempt:
+
+- Append runtime-state mounts to `/etc/fstab` using:
+
+```powershell
+Set-Content -Encoding UTF8
+```
+
+Failure:
+
+```text
+fstab_read_flags: invalid fstab option - 'description'
+```
+
+Cause:
+
+- Windows PowerShell 5 writes UTF-8 with BOM for `-Encoding UTF8`.
+- MSYS2/Cygwin fstab parsing did not tolerate that BOM cleanly.
+- The parser then misread the existing comment text.
+
+Fix:
+
+- Write MSYS2 config files with UTF-8 no BOM:
+
+```powershell
+[System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))
+```
+
+Result:
+
+- `/etc/fstab` parsed correctly after the change.
+
+### Trial 7 - Result JSON Accidentally Serialized PowerShell Metadata
+
+Attempt:
+
+- Store the standard-user command output from:
+
+```powershell
+Get-Content -Raw
+```
+
+Failure:
+
+- `runtime-state-result.json` became huge and included PowerShell extended
+  object metadata such as `PSDrive`, provider information, and large type data.
+
+Cause:
+
+- The result object captured a PowerShell object with extended properties
+  instead of a plain string.
+
+Fix:
+
+- Read log output with:
+
+```powershell
+[System.IO.File]::ReadAllText($outputPath)
+```
+
+Result:
+
+- Result JSON stayed small and useful.
+
+### Successful Runtime-State Test
+
+Before fstab changes:
+
+```text
+/tmp        -> C:\Program Files\MSYS2\tmp
+/var/tmp    -> C:\Program Files\MSYS2\var\tmp
+/dev/shm    -> C:\Program Files\MSYS2\dev\shm
+/dev/mqueue -> C:\Program Files\MSYS2\dev\mqueue
+```
+
+Standard user before fstab changes:
+
+```text
+HOME=/c/Users/RuntimeUser
+HOME writable
+/tmp not-writable
+/var/tmp not-writable
+/dev/shm not-writable
+/dev/mqueue not-writable
+/usr/bin not-writable
+/ucrt64/bin not-writable
+/var/lib/pacman not-writable
+```
+
+Experimental fstab entries:
+
+```fstab
+none /tmp usertemp binary,posix=0,noacl 0 0
+none /var/tmp usertemp binary,posix=0,noacl 0 0
+none /dev/shm usertemp binary,posix=0,noacl 0 0
+none /dev/mqueue usertemp binary,posix=0,noacl 0 0
+```
+
+After fstab changes:
+
+```text
+/tmp        -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/var/tmp    -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/dev/shm    -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+/dev/mqueue -> C:\Users\WDAGUtilityAccount\AppData\Local\Temp
+```
+
+Standard user after fstab changes:
+
+```text
+HOME=/c/Users/RuntimeUser
+HOME writable
+/tmp writable
+/var/tmp writable
+/dev/shm writable
+/dev/mqueue writable
+/usr/bin not-writable
+/ucrt64/bin not-writable
+/var/lib/pacman not-writable
+zsh-heredoc-ok
+```
+
+Important caveat:
+
+- The current installer still creates the installing user's skeleton directory
+  under `C:\Program Files\MSYS2\home` before `db_home: windows` is applied.
+- This does not break later standard-user `HOME`, but it proves installer
+  ordering is wrong and must be fixed.
+
+### Decisions From This Experiment
+
+- Keep MSYS2 installed under `C:\Program Files\MSYS2`.
+- Keep `C:\opt` as a compatibility facade only.
+- Use `db_home: windows` before first MSYS2 first-run/login.
+- Use `usertemp` mounts for `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`
+  unless later package testing finds a specific incompatibility.
+- Do not grant broad ordinary-user write access to the MSYS2 root.
+- Write MSYS2 config files with UTF-8 no BOM or ASCII.
+- Set zsh defaults after runtime temp redirect:
+
+```zsh
+export TMPDIR="${TMPDIR:-/tmp}"
+export TMPPREFIX="${TMPPREFIX:-/tmp/zsh}"
+```
+
+### Follow-up Work
+
+- Implement the fstab runtime mounts in `WindowsZshInstaller.ps1`.
+- Move `db_home: windows` setup before the first MSYS2 first-run command.
+- Add zsh `TMPDIR` and `TMPPREFIX` defaults.
+- Add Sandbox checks for `/ucrt64/etc/ssl/certs/ca-bundle.crt` after install
+  and repair.
+- Add ACL checks for the machine shim directory:
+  `C:\ProgramData\WindowsZshInstaller\bin`.

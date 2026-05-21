@@ -136,6 +136,48 @@ Write-permission model:
   and documented, with Sandbox tests proving normal users cannot modify program
   binaries or command shims through it.
 
+User-writable runtime redirection plan:
+
+- `$HOME`: keep `db_home: windows`, but write it before the first MSYS2
+  first-run/login command. The installer should not create
+  `C:\Program Files\MSYS2\home\<installing-user>` during setup.
+- `/tmp`: prefer an `/etc/fstab` `usertemp` mount so `/tmp` resolves to the
+  current Windows user's `%TEMP%`, not to `C:\Program Files\MSYS2\tmp`.
+- zsh temp files: set machine zsh defaults so interactive zsh has a writable
+  temp prefix, for example `TMPDIR=/tmp` and `TMPPREFIX=/tmp/zsh`, after `/tmp`
+  is redirected.
+- `/var/tmp`: test whether `usertemp` works directly for `/var/tmp`. If not,
+  test a bind mount or symlink strategy that makes `/var/tmp` follow `/tmp`.
+- `/dev/shm` and `/dev/mqueue`: test `usertemp` or another runtime mount first.
+  If MSYS2 does not support a clean redirect for these paths, use only narrow
+  leaf-directory ACLs as a fallback, never broad write access to the MSYS2 root.
+- Sandbox validation must prove ordinary users can write the redirected runtime
+  paths and still cannot write `/usr`, `/ucrt64/bin`, `/ucrt64/lib`, package
+  hooks, package databases, command shims, DLLs, or EXEs.
+
+Sandbox result, 2026-05-21:
+
+- Detailed trial-and-error notes are kept in `EXPERIMENTS.md`. Keep those
+  failed attempts documented; they are part of the design record.
+- Before runtime redirection, a standard user could not write `/tmp`,
+  `/var/tmp`, `/dev/shm`, or `/dev/mqueue`; all of them resolved inside
+  `C:\Program Files\MSYS2`.
+- `db_home: windows` correctly gives a standard user `HOME=/c/Users/<user>`,
+  and that HOME is writable.
+- The current installer still creates the installing user's skeleton directory
+  under `C:\Program Files\MSYS2\home` before `db_home: windows` is applied.
+  This confirms that installer ordering must be fixed.
+- `usertemp` works in Sandbox for all four tested runtime mount points:
+  `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
+- After adding the `usertemp` mounts, a standard user can write `/tmp`,
+  `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
+- After adding the `usertemp` mounts, a standard user still cannot write
+  `/usr/bin`, `/ucrt64/bin`, or `/var/lib/pacman`.
+- zsh here-doc temp file creation succeeds after the runtime temp redirect.
+- Test scripts must write MSYS2 config files as UTF-8 without BOM or ASCII.
+  PowerShell 5 `Set-Content -Encoding UTF8` adds a BOM and can break MSYS2
+  config parsing such as `/etc/fstab`.
+
 ## MSI 0.2
 
 The MSI should call the same PowerShell logic instead of duplicating behavior.
