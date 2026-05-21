@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'clean', 'restore', 'repair', 'modify', 'status')]
+    [ValidateSet('install', 'clean', 'restore', 'repair', 'modify', 'status', 'user-repair')]
     [string]$Action,
 
     [string]$LogPath,
@@ -10,7 +10,9 @@ param(
     [switch]$NoElevate,
     [switch]$PauseOnExit,
     [switch]$AddCommandShim,
-    [switch]$RemoveCommandShim
+    [switch]$RemoveCommandShim,
+    [switch]$AddWindowsTerminalProfile,
+    [switch]$RemoveWindowsTerminalProfile
 )
 
 Set-StrictMode -Version 2.0
@@ -29,13 +31,12 @@ $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
 $Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.7'
+$Script:InstallerVersion = '0.1.8'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
 
 $Script:ScriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-$Script:LogsDir = Join-Path $Script:ScriptRoot 'logs'
 $Script:AssetsDir = Join-Path $Script:ScriptRoot 'assets'
 $Script:DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) 'WindowsZshInstaller'
 $Script:ProgramDataRoot = [Environment]::GetFolderPath('CommonApplicationData')
@@ -43,8 +44,14 @@ if (-not $Script:ProgramDataRoot) {
     $Script:ProgramDataRoot = $env:ProgramData
 }
 $Script:ProductDataRoot = Join-Path $Script:ProgramDataRoot 'WindowsZshInstaller'
+$Script:LogsDir = Join-Path $Script:ProductDataRoot 'logs'
 $Script:ShimRoot = Join-Path $Script:ProductDataRoot 'bin'
 $Script:ZshShimPath = Join-Path $Script:ShimRoot 'zsh.cmd'
+$Script:InstallStatePath = Join-Path $Script:ProductDataRoot 'install-state.json'
+$Script:WindowsTerminalFragmentRoot = Join-Path $Script:ProgramDataRoot 'Microsoft\Windows Terminal\Fragments\WindowsZshInstaller'
+$Script:WindowsTerminalFragmentPath = Join-Path $Script:WindowsTerminalFragmentRoot 'zsh-prompt.json'
+$Script:WindowsTerminalFragmentNamespaceGuid = [Guid]'{f65ddb7e-706b-4499-8a50-40313caf510a}'
+$Script:WindowsTerminalProfileName = 'Zsh Prompt'
 $Script:MachineEnvironmentKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 
 function Initialize-KnownFolderApi {
@@ -217,16 +224,40 @@ $Script:ShortcutName = 'Zsh Prompt.lnk'
 $Script:CommonPrograms = [Environment]::GetFolderPath('CommonPrograms')
 $Script:ShortcutPath = Join-Path $Script:CommonPrograms $Script:ShortcutName
 
+function Get-WritableLogDirectory {
+    $candidateDirs = @(
+        $Script:LogsDir,
+        (Join-Path (Join-Path ([System.IO.Path]::GetTempPath()) 'WindowsZshInstaller') 'logs')
+    )
+
+    foreach ($dir in $candidateDirs) {
+        try {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $probe = Join-Path $dir ('.write-test-{0}.tmp' -f ([Guid]::NewGuid().ToString('N')))
+            [System.IO.File]::WriteAllText($probe, 'ok', $Script:Utf8NoBom)
+            Remove-Item -LiteralPath $probe -Force
+            return $dir
+        } catch {
+        }
+    }
+
+    throw 'Could not find a writable log directory.'
+}
+
+function New-DefaultLogFilePath {
+    param([string]$FileName)
+
+    return Join-Path (Get-WritableLogDirectory) $FileName
+}
+
 if (-not $LogPath) {
-    New-Item -ItemType Directory -Force -Path $Script:LogsDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $LogPath = Join-Path $Script:LogsDir "$Action-$stamp.log"
+    $LogPath = New-DefaultLogFilePath "$Action-$stamp.log"
 }
 
 if (-not $ProgressPath) {
-    New-Item -ItemType Directory -Force -Path $Script:LogsDir | Out-Null
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $ProgressPath = Join-Path $Script:LogsDir "$Action-$stamp.jsonl"
+    $ProgressPath = New-DefaultLogFilePath "$Action-$stamp.jsonl"
 }
 
 $Script:LogPath = $LogPath
@@ -301,6 +332,8 @@ function Restart-ElevatedIfNeeded {
     if ($PauseOnExit) { $args += '-PauseOnExit' }
     if ($AddCommandShim) { $args += '-AddCommandShim' }
     if ($RemoveCommandShim) { $args += '-RemoveCommandShim' }
+    if ($AddWindowsTerminalProfile) { $args += '-AddWindowsTerminalProfile' }
+    if ($RemoveWindowsTerminalProfile) { $args += '-RemoveWindowsTerminalProfile' }
 
     $process = Start-Process -FilePath $powershell -ArgumentList $args -Verb RunAs -Wait -PassThru
     exit $process.ExitCode
@@ -835,6 +868,256 @@ function Test-ZshShimConfigured {
     return (Test-PathListContains -Entries @(Split-PathList (Get-MachinePathValue)) -Entry $Script:ShimRoot)
 }
 
+function Assert-SafeWindowsTerminalFragmentPath {
+    param([string]$Path)
+
+    $pathFull = Normalize-PathText $Path
+    $rootFull = Normalize-PathText $Script:WindowsTerminalFragmentRoot
+    if (-not $pathFull -or -not $rootFull -or -not $pathFull.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-WithMessage "Refusing to touch unexpected Windows Terminal fragment path: $Path."
+    }
+}
+
+function Convert-GuidToNetworkBytes {
+    param([Guid]$Guid)
+
+    $bytes = $Guid.ToByteArray()
+    return [byte[]]@(
+        $bytes[3], $bytes[2], $bytes[1], $bytes[0],
+        $bytes[5], $bytes[4],
+        $bytes[7], $bytes[6],
+        $bytes[8], $bytes[9], $bytes[10], $bytes[11], $bytes[12], $bytes[13], $bytes[14], $bytes[15]
+    )
+}
+
+function Convert-NetworkBytesToGuid {
+    param([byte[]]$Bytes)
+
+    if ($Bytes.Count -ne 16) {
+        throw 'A GUID requires exactly 16 bytes.'
+    }
+
+    $guidBytes = [byte[]]@(
+        $Bytes[3], $Bytes[2], $Bytes[1], $Bytes[0],
+        $Bytes[5], $Bytes[4],
+        $Bytes[7], $Bytes[6],
+        $Bytes[8], $Bytes[9], $Bytes[10], $Bytes[11], $Bytes[12], $Bytes[13], $Bytes[14], $Bytes[15]
+    )
+    return [Guid]::new($guidBytes)
+}
+
+function New-NameBasedGuidV5 {
+    param(
+        [Guid]$Namespace,
+        [string]$Name
+    )
+
+    $namespaceBytes = Convert-GuidToNetworkBytes $Namespace
+    $nameBytes = [System.Text.Encoding]::Unicode.GetBytes($Name)
+    $inputBytes = New-Object byte[] ($namespaceBytes.Length + $nameBytes.Length)
+    [Array]::Copy($namespaceBytes, 0, $inputBytes, 0, $namespaceBytes.Length)
+    [Array]::Copy($nameBytes, 0, $inputBytes, $namespaceBytes.Length, $nameBytes.Length)
+
+    $sha1 = [System.Security.Cryptography.SHA1]::Create()
+    try {
+        $hash = $sha1.ComputeHash($inputBytes)
+    } finally {
+        $sha1.Dispose()
+    }
+
+    $guidBytes = New-Object byte[] 16
+    [Array]::Copy($hash, 0, $guidBytes, 0, 16)
+    $guidBytes[6] = [byte](($guidBytes[6] -band 0x0f) -bor 0x50)
+    $guidBytes[8] = [byte](($guidBytes[8] -band 0x3f) -bor 0x80)
+    return Convert-NetworkBytesToGuid $guidBytes
+}
+
+function Get-WindowsTerminalProfileGuid {
+    $appNamespace = New-NameBasedGuidV5 -Namespace $Script:WindowsTerminalFragmentNamespaceGuid -Name 'WindowsZshInstaller'
+    $profileGuid = New-NameBasedGuidV5 -Namespace $appNamespace -Name $Script:WindowsTerminalProfileName
+    return "{0}" -f $profileGuid.ToString('B')
+}
+
+function Get-WindowsTerminalCommandLine {
+    $launcher = Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd'
+    return "$launcher -defterm -here -no-start -use-full-path -$Script:Msys2Environment -shell zsh"
+}
+
+function Get-WindowsTerminalIconPath {
+    foreach ($iconName in $Script:InstallStrategy.Msys2IconCandidates) {
+        $candidate = Join-Path $Script:Msys2OptRoot $iconName
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function New-WindowsTerminalProfileFragment {
+    New-Item -ItemType Directory -Force -Path $Script:WindowsTerminalFragmentRoot | Out-Null
+
+    $profile = [ordered]@{
+        guid = Get-WindowsTerminalProfileGuid
+        name = $Script:WindowsTerminalProfileName
+        commandline = Get-WindowsTerminalCommandLine
+        startingDirectory = '%USERPROFILE%'
+        hidden = $false
+        suppressApplicationTitle = $false
+    }
+
+    $iconPath = Get-WindowsTerminalIconPath
+    if ($iconPath) {
+        $profile['icon'] = $iconPath
+    }
+
+    $fragment = [ordered]@{
+        profiles = @($profile)
+    }
+
+    $json = ($fragment | ConvertTo-Json -Depth 6)
+    [System.IO.File]::WriteAllText($Script:WindowsTerminalFragmentPath, ($json + [Environment]::NewLine), $Script:Utf8NoBom)
+    Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message "Created Windows Terminal fragment $Script:WindowsTerminalFragmentPath."
+}
+
+function Remove-WindowsTerminalProfileFragment {
+    if (Test-Path -LiteralPath $Script:WindowsTerminalFragmentPath) {
+        Assert-SafeWindowsTerminalFragmentPath $Script:WindowsTerminalFragmentPath
+        Remove-Item -LiteralPath $Script:WindowsTerminalFragmentPath -Force
+        Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message "Removed Windows Terminal fragment $Script:WindowsTerminalFragmentPath."
+    }
+
+    if (Test-Path -LiteralPath $Script:WindowsTerminalFragmentRoot) {
+        Assert-SafeWindowsTerminalFragmentPath (Join-Path $Script:WindowsTerminalFragmentRoot 'sentinel')
+        $children = @(Get-ChildItem -LiteralPath $Script:WindowsTerminalFragmentRoot -Force -ErrorAction SilentlyContinue)
+        if ($children.Count -eq 0) {
+            Remove-Item -LiteralPath $Script:WindowsTerminalFragmentRoot -Force
+        }
+    }
+}
+
+function Test-WindowsTerminalProfileConfigured {
+    return (Test-Path -LiteralPath $Script:WindowsTerminalFragmentPath)
+}
+
+function Get-InstallState {
+    if (-not (Test-Path -LiteralPath $Script:InstallStatePath)) {
+        return $null
+    }
+
+    try {
+        return (Get-Content -LiteralPath $Script:InstallStatePath -Raw | ConvertFrom-Json)
+    } catch {
+        Write-InstallerEvent -Type warning -Phase 'state' -Percent -1 -Message "Could not read install state: $Script:InstallStatePath."
+        return $null
+    }
+}
+
+function Write-InstallState {
+    New-Item -ItemType Directory -Force -Path $Script:ProductDataRoot | Out-Null
+
+    $existing = Get-InstallState
+    $installedAt = [DateTimeOffset]::Now.ToString('o')
+    if ($existing -and $existing.PSObject.Properties['installedAt'] -and $existing.installedAt) {
+        $installedAt = [string]$existing.installedAt
+    }
+
+    $state = [ordered]@{
+        schemaVersion = 1
+        productName = $Script:ProductName
+        installedVersion = $Script:InstallerVersion
+        installedAt = $installedAt
+        updatedAt = [DateTimeOffset]::Now.ToString('o')
+        msys2Release = $Script:Msys2Release
+        msys2Environment = $Script:Msys2Environment
+        msys2Root = $Script:Msys2Root
+        msys2OptRoot = $Script:Msys2OptRoot
+        optionalFeatures = [ordered]@{
+            commandShim = Test-ZshShimConfigured
+            windowsTerminalProfile = Test-WindowsTerminalProfileConfigured
+        }
+    }
+
+    [System.IO.File]::WriteAllText($Script:InstallStatePath, (($state | ConvertTo-Json -Depth 6) + [Environment]::NewLine), $Script:Utf8NoBom)
+    Write-InstallerEvent -Type log -Phase 'state' -Percent -1 -Message "Wrote install state $Script:InstallStatePath."
+}
+
+function Remove-InstallState {
+    if (Test-Path -LiteralPath $Script:InstallStatePath) {
+        Assert-SafeProductDataPath $Script:InstallStatePath
+        Remove-Item -LiteralPath $Script:InstallStatePath -Force
+        Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:InstallStatePath."
+    }
+}
+
+function Get-WindowsTerminalSettingsPaths {
+    $paths = @()
+    if ($env:LOCALAPPDATA) {
+        $paths += Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
+        $paths += Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json'
+        $paths += Join-Path $env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json'
+    }
+    return $paths | Select-Object -Unique
+}
+
+function ConvertTo-JsonStringValue {
+    param([string]$Value)
+
+    $literal = $Value | ConvertTo-Json -Compress
+    if ($literal.Length -ge 2 -and $literal[0] -eq '"' -and $literal[$literal.Length - 1] -eq '"') {
+        return $literal.Substring(1, $literal.Length - 2)
+    }
+    return $literal
+}
+
+function Repair-CurrentUserWindowsTerminalProfiles {
+    $newCommandLine = Get-WindowsTerminalCommandLine
+    $newCommandLineJson = ConvertTo-JsonStringValue $newCommandLine
+    $changedCount = 0
+
+    foreach ($settingsPath in Get-WindowsTerminalSettingsPaths) {
+        if (-not (Test-Path -LiteralPath $settingsPath)) {
+            continue
+        }
+
+        try {
+            $raw = [System.IO.File]::ReadAllText($settingsPath)
+        } catch {
+            Write-InstallerEvent -Type warning -Phase 'user-repair' -Percent -1 -Message "Could not read Windows Terminal settings: $settingsPath."
+            continue
+        }
+
+        $changed = $false
+        $pattern = '("commandline"\s*:\s*")((?:\\.|[^"\\])*)(")'
+        $updated = [regex]::Replace($raw, $pattern, {
+            param($match)
+
+            $jsonValue = $match.Groups[2].Value
+            $normalized = $jsonValue -replace '\\\\', '\' -replace '\\/', '/'
+            if ($normalized -match '(?i)MSYS2[\\/]+msys2_shell\.cmd' -and
+                $normalized -match '(?i)(^|\s)-shell\s+zsh($|\s)' -and
+                $normalized -notmatch '(?i)(^|\s)-use-full-path($|\s)') {
+                Set-Variable -Name changed -Scope 1 -Value $true
+                return $match.Groups[1].Value + $newCommandLineJson + $match.Groups[3].Value
+            }
+
+            return $match.Value
+        })
+
+        if (-not $changed) {
+            Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "No stale Windows Terminal zsh profile found in $settingsPath."
+            continue
+        }
+
+        $backupPath = "$settingsPath.pre-windows-zsh-installer-$(Get-Date -Format 'yyyyMMddHHmmss').bak"
+        Copy-Item -LiteralPath $settingsPath -Destination $backupPath -Force
+        [System.IO.File]::WriteAllText($settingsPath, $updated, $Script:Utf8NoBom)
+        $changedCount++
+        Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "Migrated stale Windows Terminal zsh profile in $settingsPath. Backup: $backupPath."
+    }
+
+    Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "Current-user Windows Terminal migration changed $changedCount settings file(s)."
+}
+
 function Install-Msys2 {
     if (Test-Path -LiteralPath $Script:Msys2Root) {
         Stop-WithMessage "$Script:Msys2Root already exists. Use restore to rebuild it."
@@ -903,8 +1186,8 @@ function Assert-Msys2Installed {
 function Invoke-Install {
     Write-InstallerEvent -Type start -Phase 'install' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion install started."
     Restart-ElevatedIfNeeded
-    if ($RemoveCommandShim) {
-        Stop-WithMessage 'install does not accept -RemoveCommandShim.'
+    if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile) {
+        Stop-WithMessage 'install does not accept remove switches. Use modify after install.'
     }
 
     Invoke-Step -Phase 'opt' -Percent 10 -Message 'Preparing C:\opt layout.' -Block { Ensure-OptLayout }
@@ -920,6 +1203,12 @@ function Invoke-Install {
     } else {
         Write-InstallerEvent -Type log -Phase 'path' -Percent -1 -Message 'Skipping optional command-line zsh shim.'
     }
+    if ($AddWindowsTerminalProfile) {
+        Invoke-Step -Phase 'windowsterminal' -Percent 97 -Message 'Creating optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message 'Skipping optional Windows Terminal profile fragment.'
+    }
+    Invoke-Step -Phase 'state' -Percent 98 -Message 'Writing installed-version state.' -Block { Write-InstallState }
     Write-InstallerEvent -Type complete -Phase 'install' -Percent 100 -Message 'Install completed.'
 }
 
@@ -929,7 +1218,9 @@ function Invoke-Clean {
 
     Invoke-Step -Phase 'shortcut' -Percent 15 -Message 'Removing All Users Zsh Prompt shortcut.' -Block { Remove-ZshShortcut }
     Invoke-Step -Phase 'path' -Percent 25 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
+    Invoke-Step -Phase 'windowsterminal' -Percent 30 -Message 'Removing optional Windows Terminal profile fragment.' -Block { Remove-WindowsTerminalProfileFragment }
     Invoke-Step -Phase 'msys2' -Percent 40 -Message 'Removing MSYS2 root.' -Block { Remove-Msys2 }
+    Invoke-Step -Phase 'state' -Percent 60 -Message 'Removing installed-version state.' -Block { Remove-InstallState }
     Write-InstallerEvent -Type log -Phase 'opt' -Percent -1 -Message 'Leaving C:\opt compatibility layout in place.'
     Write-InstallerEvent -Type complete -Phase 'clean' -Percent 100 -Message 'Clean completed.'
 }
@@ -937,8 +1228,8 @@ function Invoke-Clean {
 function Invoke-Repair {
     Write-InstallerEvent -Type start -Phase 'repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion repair started."
     Restart-ElevatedIfNeeded
-    if ($AddCommandShim -or $RemoveCommandShim) {
-        Stop-WithMessage 'repair does not change optional feature selections. Use modify -AddCommandShim or modify -RemoveCommandShim.'
+    if ($AddCommandShim -or $RemoveCommandShim -or $AddWindowsTerminalProfile -or $RemoveWindowsTerminalProfile) {
+        Stop-WithMessage 'repair does not change optional feature selections. Use modify to add or remove optional features.'
     }
 
     Invoke-Step -Phase 'opt' -Percent 10 -Message 'Verifying C:\opt layout.' -Block { Ensure-OptLayout }
@@ -954,6 +1245,12 @@ function Invoke-Repair {
     } else {
         Write-InstallerEvent -Type log -Phase 'path' -Percent -1 -Message 'Optional command-line zsh shim is not configured; leaving it disabled.'
     }
+    if (Test-WindowsTerminalProfileConfigured) {
+        Invoke-Step -Phase 'windowsterminal' -Percent 95 -Message 'Repairing existing optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message 'Optional Windows Terminal profile fragment is not configured; leaving it disabled.'
+    }
+    Invoke-Step -Phase 'state' -Percent 98 -Message 'Refreshing installed-version state.' -Block { Write-InstallState }
     Write-InstallerEvent -Type complete -Phase 'repair' -Percent 100 -Message 'Repair completed.'
 }
 
@@ -964,18 +1261,40 @@ function Invoke-Modify {
     if ($AddCommandShim -and $RemoveCommandShim) {
         Stop-WithMessage 'modify cannot use both -AddCommandShim and -RemoveCommandShim.'
     }
-    if (-not $AddCommandShim -and -not $RemoveCommandShim) {
-        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim or -RemoveCommandShim.'
+    if ($AddWindowsTerminalProfile -and $RemoveWindowsTerminalProfile) {
+        Stop-WithMessage 'modify cannot use both -AddWindowsTerminalProfile and -RemoveWindowsTerminalProfile.'
     }
+    if (-not $AddCommandShim -and -not $RemoveCommandShim -and -not $AddWindowsTerminalProfile -and -not $RemoveWindowsTerminalProfile) {
+        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim or -AddWindowsTerminalProfile.'
+    }
+
+    Invoke-Step -Phase 'config' -Percent 30 -Message 'Checking MSYS2 before modifying optional features.' -Block { Assert-Msys2Installed }
 
     if ($AddCommandShim) {
-        Invoke-Step -Phase 'config' -Percent 30 -Message 'Checking MSYS2 before modifying optional features.' -Block { Assert-Msys2Installed }
         Invoke-Step -Phase 'path' -Percent 70 -Message 'Creating optional command-line zsh shim.' -Block { New-ZshShim }
-    } else {
+    }
+    if ($RemoveCommandShim) {
         Invoke-Step -Phase 'path' -Percent 70 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
     }
+    if ($AddWindowsTerminalProfile) {
+        Invoke-Step -Phase 'windowsterminal' -Percent 80 -Message 'Creating optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
+    }
+    if ($RemoveWindowsTerminalProfile) {
+        Invoke-Step -Phase 'windowsterminal' -Percent 80 -Message 'Removing optional Windows Terminal profile fragment.' -Block { Remove-WindowsTerminalProfileFragment }
+    }
+    Invoke-Step -Phase 'state' -Percent 95 -Message 'Refreshing installed-version state.' -Block { Write-InstallState }
 
     Write-InstallerEvent -Type complete -Phase 'modify' -Percent 100 -Message 'Modify completed.'
+}
+
+function Invoke-UserRepair {
+    Write-InstallerEvent -Type start -Phase 'user-repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion user-repair started."
+    if ($AddCommandShim -or $RemoveCommandShim -or $AddWindowsTerminalProfile -or $RemoveWindowsTerminalProfile) {
+        Stop-WithMessage 'user-repair does not accept optional feature switches.'
+    }
+
+    Invoke-Step -Phase 'user-repair' -Percent 50 -Message 'Migrating current-user Windows Terminal settings if needed.' -Block { Repair-CurrentUserWindowsTerminalProfiles }
+    Write-InstallerEvent -Type complete -Phase 'user-repair' -Percent 100 -Message 'User repair completed.'
 }
 
 function Invoke-Status {
@@ -995,8 +1314,11 @@ function Invoke-Status {
     $items = [ordered]@{
         ProductName = $Script:ProductName
         InstallerVersion = $Script:InstallerVersion
+        InstalledState = Get-InstallState
         AddCommandShimRequested = [bool]$AddCommandShim
         RemoveCommandShimRequested = [bool]$RemoveCommandShim
+        AddWindowsTerminalProfileRequested = [bool]$AddWindowsTerminalProfile
+        RemoveWindowsTerminalProfileRequested = [bool]$RemoveWindowsTerminalProfile
         OSArchitecture = $Script:OSArchitecture
         Msys2PayloadFile = $Script:Msys2PayloadFile
         Msys2Environment = $Script:Msys2Environment
@@ -1015,6 +1337,10 @@ function Invoke-Status {
         ZshShimPath = $Script:ZshShimPath
         ZshShimExists = Test-Path -LiteralPath $Script:ZshShimPath
         ShimRootInMachinePath = Test-PathListContains -Entries @(Split-PathList (Get-MachinePathValue)) -Entry $Script:ShimRoot
+        WindowsTerminalFragmentPath = $Script:WindowsTerminalFragmentPath
+        WindowsTerminalFragmentExists = Test-WindowsTerminalProfileConfigured
+        WindowsTerminalProfileGuid = Get-WindowsTerminalProfileGuid
+        WindowsTerminalCommandLine = Get-WindowsTerminalCommandLine
         LogPath = $Script:LogPath
         ProgressPath = $Script:ProgressPath
     }
@@ -1037,8 +1363,8 @@ try {
         'restore' {
             Write-InstallerEvent -Type start -Phase 'restore' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion restore started."
             Restart-ElevatedIfNeeded
-            if ($RemoveCommandShim) {
-                Stop-WithMessage 'restore does not accept -RemoveCommandShim.'
+            if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile) {
+                Stop-WithMessage 'restore does not accept remove switches.'
             }
             Invoke-Clean
             Invoke-Install
@@ -1047,6 +1373,7 @@ try {
         'repair' { Invoke-Repair }
         'modify' { Invoke-Modify }
         'status' { Invoke-Status }
+        'user-repair' { Invoke-UserRepair }
     }
 
     exit 0

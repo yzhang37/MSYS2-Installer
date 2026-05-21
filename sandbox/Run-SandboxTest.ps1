@@ -1,3 +1,7 @@
+param(
+    [switch]$InstallWindowsTerminal
+)
+
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
@@ -20,6 +24,7 @@ if (-not $MappedRoot) {
 }
 
 $PayloadDir = Join-Path $MappedRoot 'payload'
+$PayloadOutsideDir = Join-Path $PayloadDir 'outside'
 $HostLogsDir = Join-Path $MappedRoot 'logs'
 $WorkDir = 'C:\SandboxInstaller'
 $RunnerLog = Join-Path $HostLogsDir 'sandbox-runner.log'
@@ -120,6 +125,111 @@ function Install-ExtraGitPackage {
     Invoke-Msys2Command -Command "pacman -S --needed --noconfirm $GitPackageName" -LogName 'extra-git-install.log'
 }
 
+function Get-WindowsTerminalExecutableForTest {
+    $wtAlias = Get-Command wt.exe -ErrorAction SilentlyContinue
+    if ($wtAlias -and $wtAlias.Source) {
+        return $wtAlias.Source
+    }
+
+    foreach ($packageName in @('Microsoft.WindowsTerminal', 'Microsoft.WindowsTerminalPreview')) {
+        $packages = @(Get-AppxPackage -Name $packageName -ErrorAction SilentlyContinue)
+        foreach ($package in $packages) {
+            if ($package.InstallLocation) {
+                $candidate = Join-Path $package.InstallLocation 'WindowsTerminal.exe'
+                if (Test-Path -LiteralPath $candidate) {
+                    return $candidate
+                }
+            }
+        }
+    }
+
+    $windowsApps = Join-Path $env:ProgramFiles 'WindowsApps'
+    if (Test-Path -LiteralPath $windowsApps) {
+        $candidates = @(Get-ChildItem -LiteralPath $windowsApps -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^Microsoft\.WindowsTerminal_.*__8wekyb3d8bbwe$' } |
+            Sort-Object LastWriteTimeUtc -Descending)
+        foreach ($candidateDir in $candidates) {
+            $candidate = Join-Path $candidateDir.FullName 'WindowsTerminal.exe'
+            if (Test-Path -LiteralPath $candidate) {
+                return $candidate
+            }
+        }
+    }
+
+    return $null
+}
+
+function Get-LatestWindowsTerminalBundleUrl {
+    Write-RunnerLog 'Querying GitHub for latest Windows Terminal MSIX bundle.'
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/terminal/releases/latest' -UseBasicParsing
+    $asset = @($release.assets |
+        Where-Object {
+            $_.name -match '^Microsoft\.WindowsTerminal_.*_8wekyb3d8bbwe\.msixbundle$' -and
+            $_.name -notmatch 'PreinstallKit'
+        } |
+        Select-Object -First 1)
+
+    if (-not $asset) {
+        throw 'Could not find a Windows Terminal MSIX bundle in the latest GitHub release.'
+    }
+
+    return [string]$asset.browser_download_url
+}
+
+function Download-WindowsTerminalBundleForTest {
+    New-Item -ItemType Directory -Force -Path $PayloadOutsideDir | Out-Null
+    $url = Get-LatestWindowsTerminalBundleUrl
+    $fileName = Split-Path -Leaf ([Uri]$url).AbsolutePath
+    $destination = Join-Path $PayloadOutsideDir $fileName
+    Write-RunnerLog "Downloading Windows Terminal MSIX bundle: $fileName"
+    Invoke-WebRequest -Uri $url -OutFile $destination -UseBasicParsing
+    return Get-Item -LiteralPath $destination
+}
+
+function Install-WindowsTerminalForTest {
+    if (-not $InstallWindowsTerminal) {
+        return
+    }
+
+    Write-RunnerLog 'Preparing Windows Terminal for with-WT Sandbox test.'
+    $existingTerminal = Get-WindowsTerminalExecutableForTest
+    if ($existingTerminal) {
+        Write-RunnerLog "Windows Terminal is already available: $existingTerminal"
+        return
+    }
+
+    $packages = @()
+    if (Test-Path -LiteralPath $PayloadOutsideDir) {
+        $packages = @(Get-ChildItem -LiteralPath $PayloadOutsideDir -File -Force |
+            Where-Object { $_.Extension -in @('.msixbundle', '.msix', '.appx', '.appxbundle') } |
+            Sort-Object @{ Expression = { if ($_.Name -match 'WindowsTerminal|Microsoft\.Terminal|Microsoft\.WindowsTerminal') { 1 } else { 0 } } }, Name)
+    }
+
+    if ($packages.Count -gt 0) {
+        foreach ($package in $packages) {
+            Write-RunnerLog "Installing AppX package for WT test: $($package.Name)"
+            Add-AppxPackage -Path $package.FullName
+        }
+    } elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+        Write-RunnerLog 'No local WT AppX package found; trying winget install Microsoft.WindowsTerminal.'
+        & winget.exe install --id Microsoft.WindowsTerminal --source winget --accept-package-agreements --accept-source-agreements *> (Join-Path $HostLogsDir 'winget-wt-install.log')
+        if ($LASTEXITCODE -ne 0) {
+            throw 'winget failed to install Windows Terminal. See winget-wt-install.log.'
+        }
+    } else {
+        Write-RunnerLog 'No local WT package or winget.exe found; trying GitHub release download.'
+        $downloaded = Download-WindowsTerminalBundleForTest
+        Write-RunnerLog "Installing downloaded WT package: $($downloaded.Name)"
+        Add-AppxPackage -Path $downloaded.FullName
+    }
+
+    $terminalExe = Get-WindowsTerminalExecutableForTest
+    if (-not $terminalExe) {
+        throw 'Windows Terminal install finished, but WindowsTerminal.exe is still unavailable.'
+    }
+    Write-RunnerLog "Windows Terminal is available for with-WT Sandbox test: $terminalExe"
+}
+
 function Assert-ExtraGitPackage {
     param(
         [bool]$Expected,
@@ -146,7 +256,10 @@ function Assert-ExtraGitPackage {
 }
 
 function Assert-Installed {
-    param([bool]$ExpectCommandShim)
+    param(
+        [bool]$ExpectCommandShim,
+        [bool]$ExpectWindowsTerminalProfile
+    )
 
     Write-RunnerLog 'Asserting installed state.'
 
@@ -159,6 +272,9 @@ function Assert-Installed {
     )
     if ($ExpectCommandShim) {
         $paths += 'C:\ProgramData\WindowsZshInstaller\bin\zsh.cmd'
+    }
+    if ($ExpectWindowsTerminalProfile) {
+        $paths += 'C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json'
     }
     foreach ($linkName in $ExpectedOptLinkNames) {
         $paths += "C:\opt\$linkName"
@@ -197,6 +313,38 @@ function Assert-Installed {
         throw 'Optional zsh shim should not be created by default.'
     }
 
+    $wtFragment = 'C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json'
+    $hasWtFragment = Test-Path -LiteralPath $wtFragment
+    if ($ExpectWindowsTerminalProfile -and -not $hasWtFragment) {
+        throw 'Windows Terminal profile fragment should exist.'
+    }
+    if (-not $ExpectWindowsTerminalProfile -and $hasWtFragment) {
+        throw 'Windows Terminal profile fragment should not exist.'
+    }
+    if ($ExpectWindowsTerminalProfile) {
+        $fragmentText = Get-Content -LiteralPath $wtFragment -Raw
+        if ($fragmentText -notmatch 'Zsh Prompt' -or
+            $fragmentText -notmatch 'msys2_shell\.cmd' -or
+            $fragmentText -notmatch '-use-full-path') {
+            throw 'Windows Terminal profile fragment does not contain the expected zsh launcher.'
+        }
+    }
+
+    $installState = 'C:\ProgramData\WindowsZshInstaller\install-state.json'
+    if (-not (Test-Path -LiteralPath $installState)) {
+        throw 'Install state marker was not created.'
+    }
+    $state = Get-Content -LiteralPath $installState -Raw | ConvertFrom-Json
+    if (-not $state.installedVersion) {
+        throw 'Install state marker does not contain installedVersion.'
+    }
+    if ([bool]$state.optionalFeatures.commandShim -ne $ExpectCommandShim) {
+        throw 'Install state commandShim flag does not match expected state.'
+    }
+    if ([bool]$state.optionalFeatures.windowsTerminalProfile -ne $ExpectWindowsTerminalProfile) {
+        throw 'Install state windowsTerminalProfile flag does not match expected state.'
+    }
+
     $probeLog = Join-Path $HostLogsDir 'zsh-probe.log'
     $launcher = "C:\opt\$Msys2OptLinkName\MSYS2\msys2_shell.cmd"
     & $launcher -defterm -here -no-start "-$Msys2Environment" -shell zsh -lic 'echo ZSH_VERSION=$ZSH_VERSION; echo HOME=$HOME; echo ROOT=$(cygpath -w /); command -v zsh' *> $probeLog
@@ -229,7 +377,9 @@ function Assert-Clean {
     $removedPaths = @(
         'C:\Program Files\MSYS2',
         'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Zsh Prompt.lnk',
-        'C:\ProgramData\WindowsZshInstaller\bin\zsh.cmd'
+        'C:\ProgramData\WindowsZshInstaller\bin\zsh.cmd',
+        'C:\ProgramData\WindowsZshInstaller\install-state.json',
+        'C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json'
     )
 
     foreach ($path in $removedPaths) {
@@ -265,6 +415,9 @@ try {
     Write-RunnerLog 'Sandbox test started.'
     Write-RunnerLog "Payload: $PayloadDir"
     Write-RunnerLog "Logs: $HostLogsDir"
+    Write-RunnerLog "InstallWindowsTerminal=$InstallWindowsTerminal"
+
+    Install-WindowsTerminalForTest
 
     if (Test-Path -LiteralPath $WorkDir) {
         Remove-Item -LiteralPath $WorkDir -Recurse -Force
@@ -277,28 +430,32 @@ try {
 
     Invoke-InstallerAction 'status'
     Invoke-InstallerAction 'install'
-    Assert-Installed -ExpectCommandShim $false
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Install-ExtraGitPackage
     Assert-ExtraGitPackage -Expected $true -Label 'after-pacman-install'
 
-    Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommandShim')
-    Assert-Installed -ExpectCommandShim $true
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommandShim', '-AddWindowsTerminalProfile')
+    Assert-Installed -ExpectCommandShim $true -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-add'
 
     Invoke-InstallerAction 'repair'
-    Assert-Installed -ExpectCommandShim $true
+    Assert-Installed -ExpectCommandShim $true -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-repair'
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveCommandShim')
-    Assert-Installed -ExpectCommandShim $false
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove'
 
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveWindowsTerminalProfile')
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove-wt'
+
     Invoke-InstallerAction 'repair'
-    Assert-Installed -ExpectCommandShim $false
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Assert-ExtraGitPackage -Expected $true -Label 'after-repair-disabled'
 
     Invoke-InstallerAction 'restore'
-    Assert-Installed -ExpectCommandShim $false
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Assert-ExtraGitPackage -Expected $false -Label 'after-restore'
     Invoke-InstallerAction 'status'
 

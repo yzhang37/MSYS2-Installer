@@ -82,9 +82,21 @@ Do not use a random GUID that changes between builds.
 
 MSI running as SYSTEM should not directly rewrite every user's Windows Terminal
 `settings.json`. For users with older manually-created profiles, use Active
-Setup or a comparable user-context repair step to migrate only clearly
-identified stale `Zsh Prompt` profiles. If Windows Terminal settings are
-missing, skip migration.
+Setup or a comparable user-context repair step that runs:
+
+```text
+WindowsZshInstaller.ps1 user-repair -Quiet
+```
+
+That step migrates only clearly identified stale `Zsh Prompt` profiles. If
+Windows Terminal settings are missing, skip migration.
+
+MSI Modify mapping for the WT feature:
+
+```text
+Enable WT profile  -> WindowsZshInstaller.ps1 modify -Quiet -AddWindowsTerminalProfile
+Disable WT profile -> WindowsZshInstaller.ps1 modify -Quiet -RemoveWindowsTerminalProfile
+```
 
 Uninstall always calls `clean` and removes the shim if it exists.
 
@@ -117,3 +129,29 @@ A future bootstrapper or custom UI can:
 
 This can be implemented with WiX Burn, a small C# helper, or another installer
 framework without changing the core installation semantics.
+
+## Release zip
+
+The script package can be built with:
+
+```powershell
+.\packaging\New-ReleasePackage.ps1
+```
+
+It writes `out\WindowsZshInstaller-<version>.zip`. The `out\` directory is
+ignored by Git.
+
+## Sandbox WT test input
+
+Default Windows Sandbox images do not include Windows Terminal. For a with-WT
+Sandbox run, place a Windows Terminal `.msixbundle` plus any needed AppX
+dependencies under `outside\`, then run:
+
+```powershell
+.\sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal
+```
+
+If no local package is present, the Sandbox runner tries `winget install
+Microsoft.WindowsTerminal`. If `winget` is also unavailable, it downloads the
+latest stable `.msixbundle` from the official `microsoft/terminal` GitHub
+release.

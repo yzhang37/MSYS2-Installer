@@ -4,7 +4,8 @@ param(
     [int]$IdleTimeoutSeconds = 300,
     [int]$MaxSeconds = 900,
     [switch]$KeepLogs,
-    [switch]$CloseOnFailure
+    [switch]$CloseOnFailure,
+    [switch]$WithWindowsTerminal
 )
 
 Set-StrictMode -Version 2.0
@@ -61,9 +62,14 @@ function Sync-Payload {
     New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 
     $payloadAssets = Join-Path $PayloadDir 'assets'
+    $payloadOutside = Join-Path $PayloadDir 'outside'
     Assert-SafePath -Path $payloadAssets -ExpectedParent $SandboxDir
     if (Test-Path -LiteralPath $payloadAssets) {
         Remove-Item -LiteralPath $payloadAssets -Recurse -Force
+    }
+    Assert-SafePath -Path $payloadOutside -ExpectedParent $SandboxDir
+    if (Test-Path -LiteralPath $payloadOutside) {
+        Remove-Item -LiteralPath $payloadOutside -Recurse -Force
     }
 
     foreach ($name in @('WindowsZshInstaller.ps1', 'Install.cmd', 'Clean.cmd', 'Restore.cmd', 'Repair.cmd', 'README.md')) {
@@ -78,10 +84,29 @@ function Sync-Payload {
     } else {
         New-Item -ItemType Directory -Force -Path $payloadAssets | Out-Null
     }
+
+    if ($WithWindowsTerminal) {
+        New-Item -ItemType Directory -Force -Path $payloadOutside | Out-Null
+        $outside = Join-Path $ProjectRoot 'outside'
+        if (Test-Path -LiteralPath $outside) {
+            Get-ChildItem -LiteralPath $outside -File -Force |
+                Where-Object {
+                    $_.Extension -in @('.msixbundle', '.msix', '.appx', '.appxbundle') -and
+                    $_.Name -match 'WindowsTerminal|Microsoft\.Terminal|Microsoft\.WindowsTerminal|VCLibs|UI\.Xaml'
+                } |
+                ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $payloadOutside $_.Name) -Force
+                }
+        }
+    }
 }
 
 function Write-Wsb {
     $hostFolder = $SandboxDir
+    $runnerArguments = ''
+    if ($WithWindowsTerminal) {
+        $runnerArguments = ' -InstallWindowsTerminal'
+    }
     $xml = @"
 <Configuration>
   <Networking>Enable</Networking>
@@ -93,7 +118,7 @@ function Write-Wsb {
     </MappedFolder>
   </MappedFolders>
   <LogonCommand>
-    <Command>cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\Desktop\sandbox\payload\Run-SandboxTest.ps1"</Command>
+    <Command>cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\Desktop\sandbox\payload\Run-SandboxTest.ps1"$runnerArguments</Command>
   </LogonCommand>
 </Configuration>
 "@

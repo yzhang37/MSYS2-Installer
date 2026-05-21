@@ -505,3 +505,50 @@ Reference:
 
 - Microsoft Learn: Windows Terminal JSON fragment extensions
   https://learn.microsoft.com/en-us/windows/terminal/json-fragment-extensions
+
+## 2026-05-21 - 0.1.8 Windows Terminal Integration Implementation
+
+Implemented:
+
+- `-AddWindowsTerminalProfile` creates:
+
+```text
+C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json
+```
+
+- `-RemoveWindowsTerminalProfile` removes that fragment.
+- `repair` refreshes the fragment only if it already exists.
+- `user-repair` migrates current-user stale Windows Terminal command lines
+  without parsing or rewriting the whole JSONC file.
+- The migration is conservative: it only replaces a `commandline` string that
+  contains `MSYS2\msys2_shell.cmd`, contains `-shell zsh`, and lacks
+  `-use-full-path`.
+- A backup file is created next to the user's `settings.json` before writing.
+
+Local non-destructive checks:
+
+- `status` succeeded with explicit temp log paths.
+- A fake `%LOCALAPPDATA%` Windows Terminal `settings.json` containing comments
+  was migrated in place. The stale zsh command gained `-use-full-path`, the
+  unrelated PowerShell profile stayed unchanged, and a backup was created.
+- `packaging\New-ReleasePackage.ps1` generated:
+
+```text
+out\WindowsZshInstaller-0.1.8.zip
+```
+
+Sandbox note:
+
+- Default Windows Sandbox does not include Windows Terminal, so the normal
+  Sandbox test can validate that the fragment file is created and that install
+  still succeeds without WT.
+- `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` prepares a with-WT path.
+  It copies local WT/AppX dependency packages from `outside\` when present, or
+  tries `winget install Microsoft.WindowsTerminal` inside Sandbox.
+- First `-WithWindowsTerminal` attempt failed because default Sandbox had no WT,
+  no local package, and no `winget.exe`.
+- The with-WT runner now has a third fallback: download the latest stable
+  Windows Terminal `.msixbundle` from the official `microsoft/terminal` GitHub
+  release and install it with `Add-AppxPackage`.
+- If local package, `winget`, and GitHub download all fail, the with-WT Sandbox
+  test fails clearly instead of pretending WT discovery was verified.

@@ -27,6 +27,8 @@ MSYS2 + zsh prompt. Keep the product narrow.
   without changing optional feature selections.
 - `modify`: change explicit optional feature selections.
 - `status`: inspect current state.
+- `user-repair`: run current-user migration only. It must not require admin and
+  must not modify machine-level optional feature selections.
 
 Do not map MSI Repair to `restore`.
 
@@ -35,7 +37,7 @@ Do not map MSI Repair to `restore`.
 Windows Terminal support is optional. The installer must still work on machines
 without Windows Terminal.
 
-Preferred integration:
+Implemented integration:
 
 - machine-wide profile fragment:
   `C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`
@@ -45,12 +47,18 @@ Preferred integration:
   namespace rule, using app name `WindowsZshInstaller` and profile name
   `Zsh Prompt`
 
-Avoid rewriting user `settings.json` as the primary installation method. A
-user-context migration may repair a clearly recognized old `Zsh Prompt` profile,
-but it must skip unrelated profiles and must tolerate missing Windows Terminal.
+Avoid rewriting user `settings.json` as the primary installation method.
+`user-repair` may repair a clearly recognized old `Zsh Prompt` profile, but it
+must skip unrelated profiles and must tolerate missing Windows Terminal.
 
 MSI should expose Windows Terminal support as an optional component, similar to
 the optional command shim.
+
+Default Windows Sandbox images do not include Windows Terminal. Keep no-WT and
+with-WT Sandbox tests separate. Use
+`sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` for the with-WT path; it
+uses local AppX packages from `outside\` when available, then falls back to
+`winget`, then to the official `microsoft/terminal` GitHub release.
 
 ## Documentation Discipline
 

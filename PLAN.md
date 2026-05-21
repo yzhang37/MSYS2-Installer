@@ -53,6 +53,10 @@ Windows Zsh Installer does not own:
 - Launch zsh with MSYS2 `-use-full-path` so Windows PATH tools such as Git for
   Windows are available inside zsh without exposing all MSYS2 commands globally.
 - Add optional `zsh.cmd` shim through `-AddCommandShim`.
+- Add optional Windows Terminal profile fragment through
+  `-AddWindowsTerminalProfile`.
+- Add current-user Windows Terminal stale profile migration through
+  `user-repair`.
 - Add `install`, `clean`, `restore`, `repair`, and `status`.
 - Add `modify` for explicit optional feature changes.
 - Add `Repair.cmd`.
@@ -63,6 +67,10 @@ Windows Zsh Installer does not own:
 - Redirect `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue` with `usertemp`
   before MSYS2 first-run.
 - Add machine zsh temp defaults for `TMPDIR` and `TMPPREFIX`.
+- Add installed-version marker under `C:\ProgramData\WindowsZshInstaller`.
+- Move default logs to `C:\ProgramData\WindowsZshInstaller\logs`, with a temp
+  fallback when ProgramData is not writable before elevation.
+- Add release zip packaging script under `packaging\New-ReleasePackage.ps1`.
 - Verify in Windows Sandbox that `repair` preserves a pacman-installed package
   and `restore` removes it. Git is used only as the test fixture.
 - Verify in Windows Sandbox that the installer-owned runtime mounts keep
@@ -78,14 +86,13 @@ entry points.
 - Keep `Install.cmd`, `Clean.cmd`, `Restore.cmd`, and `Repair.cmd`.
 - Keep `restore` as an explicit reset-to-initial-state operation.
 - Keep `repair` non-destructive.
-- Keep Windows Terminal support optional. The script may prepare the profile
-  fragment once the feature is implemented, but zsh must remain launchable
-  without Windows Terminal.
-- Add an installed-version marker so `status` can distinguish script version
-  from installed machine state.
+- Keep Windows Terminal support optional. zsh must remain launchable without
+  Windows Terminal.
+- Use `status` to distinguish script version from installed machine state.
 - Re-run manual Sandbox testing after each behavioral change.
 - Package release zip under `out/`, with `out/` ignored by Git.
-- Commit the 0.1.5 repair/modify work after review.
+- Add a dedicated Windows Terminal Sandbox path that installs WT in Sandbox
+  first, because default Windows Sandbox images do not include Windows Terminal.
 
 ## Blocking Runtime State Separation Audit
 
@@ -107,9 +114,9 @@ Known high-risk areas:
 - UCRT `ca-certificates` / `p11-kit extract` must be tested after install and
   repair. A zero-byte or stale `ca-bundle.crt` makes UCRT `curl` and `git`
   unusable.
-- Installer logs currently default to `logs\` beside the script. MSI packaging
-  must not rely on a writable install directory; logs should go to an explicit
-  mutable location such as `%ProgramData%` or a caller-supplied path.
+- Installer logs must not default to `logs\` beside the script. Keep this
+  invariant: logs should go to an explicit mutable location such as
+  `%ProgramData%`, a caller-supplied path, or a temp fallback before elevation.
 - The machine PATH shim directory under `C:\ProgramData\WindowsZshInstaller\bin`
   contains executable command shims. Its ACL must be verified so normal users
   cannot replace machine-level commands.
@@ -206,6 +213,25 @@ Implementation result, 2026-05-21:
   runtime temp mounts, still cannot write `/usr/bin`, `/ucrt64/bin`, or
   `/var/lib/pacman`, and `zsh` here-doc temp creation succeeds.
 
+Implementation result, 0.1.8:
+
+- `install`, `restore`, and `modify` can create the optional machine-wide
+  Windows Terminal fragment with `-AddWindowsTerminalProfile`.
+- `modify -RemoveWindowsTerminalProfile` and `clean` remove the fragment.
+- `repair` refreshes the fragment only when it already exists; repair does not
+  turn optional Windows Terminal integration on or off.
+- `user-repair` can migrate the current user's stale Windows Terminal
+  `settings.json` profile when it clearly points to `MSYS2\msys2_shell.cmd`
+  with `-shell zsh` but lacks `-use-full-path`.
+- `install-state.json` records the installed script version and optional
+  feature state.
+- Default logs use ProgramData with a temp fallback.
+- `packaging\New-ReleasePackage.ps1` creates the ignored `out\` release zip.
+- `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` can prepare a Sandbox
+  run that installs WT from local AppX packages in `outside\` or, if available,
+  from `winget`. If neither is available, it downloads the latest stable
+  `.msixbundle` from the official `microsoft/terminal` GitHub release.
+
 ## MSI 0.2
 
 The MSI should call the same PowerShell logic instead of duplicating behavior.
@@ -256,14 +282,14 @@ Design notes:
 - Do not put full MSYS2 `usr\bin`, `ucrt64\bin`, or similar directories into the
   machine PATH by default.
 - The current product-owned shim is `zsh.cmd` only.
-- Windows Terminal support should use an official JSON fragment instead of
+- Windows Terminal support uses an official JSON fragment instead of
   directly rewriting every user's `settings.json` as the primary path.
 - Machine-level Windows Terminal fragment location:
   `C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`.
 - Current-user Windows Terminal fragment location, if a future user-only install
   mode exists:
   `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json`.
-- The Windows Terminal profile should use a stable GUID generated with Windows
+- The Windows Terminal profile uses a stable GUID generated with Windows
   Terminal's documented UUIDv5 fragment rule, using the Windows Terminal
   fragment namespace, an application namespace for `WindowsZshInstaller`, and
   profile name `Zsh Prompt`.
@@ -279,9 +305,9 @@ Design notes:
   detected, such as a profile whose command line points at `MSYS2\msys2_shell.cmd`
   with `-shell zsh` but lacks required launcher flags like `-use-full-path`.
 - Because MSI runs elevated or as SYSTEM, per-user Windows Terminal migration
-  should be done by user-context repair, for example through Active Setup or a
-  future first-run helper. The user-context migration must skip missing Windows
-  Terminal settings and must not rewrite unrelated profiles.
+  should call `user-repair` from a user-context mechanism, for example Active
+  Setup or a future first-run helper. The user-context migration must skip
+  missing Windows Terminal settings and must not rewrite unrelated profiles.
 - Do not add tool-specific shims such as `git.cmd` to the current product
   roadmap. Advanced users can configure absolute tool paths or maintain their
   own shims.
@@ -345,7 +371,8 @@ Minimum Sandbox checks:
 - `clean` removes MSYS2 and Windows entries but keeps `C:\opt`
 - Start Menu entry opens zsh for a fresh Windows user
 - optional Windows Terminal fragment appears as `Zsh Prompt` when Windows
-  Terminal is installed
+  Terminal is installed. Default Sandbox does not include Windows Terminal, so
+  use `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` for this path.
 - installing without Windows Terminal does not fail
 - existing stale user Windows Terminal profile that launches `msys2_shell.cmd`
   without `-use-full-path` is migrated by user-context repair

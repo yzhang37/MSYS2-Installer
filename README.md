@@ -49,9 +49,9 @@ Windows command-line tools that are already on the Windows PATH, such as Git for
 Windows, while still keeping the MSYS2 directories out of the machine PATH.
 
 Windows Terminal support is optional. The core installer creates a normal Start
-Menu shortcut and does not require Windows Terminal to exist. The planned MSI
-integration should add a Windows Terminal profile through the official
-machine-wide fragment location:
+Menu shortcut and does not require Windows Terminal to exist. When
+`-AddWindowsTerminalProfile` is used, the installer adds a profile through the
+official machine-wide fragment location:
 
 ```text
 C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prompt.json
@@ -59,9 +59,9 @@ C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prom
 
 That profile is harmless on machines without Windows Terminal. If Windows
 Terminal is installed later, it can discover the fragment then. Existing
-hand-written user profiles are not the primary configuration surface; only a
-clearly recognized old `Zsh Prompt` profile should be migrated by a user-context
-repair step.
+hand-written user profiles are not the primary configuration surface. The
+`user-repair` action only migrates a clearly recognized old `Zsh Prompt`
+profile that launches MSYS2 zsh without the current launcher flags.
 
 The script uses the official MSYS2 base self-extracting archive, not the GUI
 installer. The base archive contains the MSYS2 files only and does not create
@@ -155,11 +155,13 @@ it.
 
 The PowerShell installer writes:
 
-- human-readable logs to `logs\*.log`
-- machine-readable progress events to `logs\*.jsonl`
+- human-readable logs to `C:\ProgramData\WindowsZshInstaller\logs\*.log`
+- machine-readable progress events to
+  `C:\ProgramData\WindowsZshInstaller\logs\*.jsonl`
 
 The JSONL progress stream is intended for a future MSI, bootstrapper, or custom
-installer UI.
+installer UI. If ProgramData is not writable before elevation, the script falls
+back to the current user's temp directory until an explicit log path is supplied.
 
 ## Direct PowerShell usage
 
@@ -170,6 +172,7 @@ installer UI.
 .\WindowsZshInstaller.ps1 repair
 .\WindowsZshInstaller.ps1 modify
 .\WindowsZshInstaller.ps1 status
+.\WindowsZshInstaller.ps1 user-repair
 ```
 
 Current action semantics:
@@ -181,6 +184,7 @@ restore  -> clean, then install again; this is a destructive factory reset
 repair   -> refresh Windows entries and defaults without deleting MSYS2 packages
 modify   -> change explicit optional feature selections
 status   -> inspect current state
+user-repair -> migrate current-user Windows Terminal settings when needed
 ```
 
 To also create the optional `zsh` command for `cmd.exe` and PowerShell:
@@ -191,15 +195,29 @@ To also create the optional `zsh` command for `cmd.exe` and PowerShell:
 .\WindowsZshInstaller.ps1 modify -AddCommandShim
 ```
 
+To also create the optional Windows Terminal profile fragment:
+
+```powershell
+.\WindowsZshInstaller.ps1 install -AddWindowsTerminalProfile
+.\WindowsZshInstaller.ps1 restore -AddWindowsTerminalProfile
+.\WindowsZshInstaller.ps1 modify -AddWindowsTerminalProfile
+```
+
 To remove the optional command shim later:
 
 ```powershell
 .\WindowsZshInstaller.ps1 modify -RemoveCommandShim
 ```
 
-`repair` does not change optional feature selections. If the command shim is
-already configured, `repair` refreshes it; if it is not configured, `repair`
-leaves it disabled.
+To remove the optional Windows Terminal profile fragment later:
+
+```powershell
+.\WindowsZshInstaller.ps1 modify -RemoveWindowsTerminalProfile
+```
+
+`repair` does not change optional feature selections. If the command shim or
+Windows Terminal profile fragment is already configured, `repair` refreshes it;
+if an optional feature is not configured, `repair` leaves it disabled.
 
 MSI mapping later:
 
