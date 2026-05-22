@@ -230,7 +230,9 @@ Implementation result, 0.1.8:
 - `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` can prepare a Sandbox
   run that installs WT from local AppX packages in `outside\` or, if available,
   from `winget`. If neither is available, it downloads the latest stable
-  `.msixbundle` from the official `microsoft/terminal` GitHub release.
+  `.msixbundle` from the official `microsoft/terminal` GitHub release. The
+  with-WT runner also installs `Microsoft.UI.Xaml.2.8.<arch>.appx` first when
+  sideloading WT, because the WT package depends on that framework.
 
 ## MSI 0.2
 

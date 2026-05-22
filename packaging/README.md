@@ -154,4 +154,6 @@ dependencies under `outside\`, then run:
 If no local package is present, the Sandbox runner tries `winget install
 Microsoft.WindowsTerminal`. If `winget` is also unavailable, it downloads the
 latest stable `.msixbundle` from the official `microsoft/terminal` GitHub
-release.
+release. For sideloaded WT packages, it also installs
+`Microsoft.UI.Xaml.2.8.<arch>.appx` first, using `outside\` or the official
+`microsoft-ui-xaml` GitHub release.

@@ -58,7 +58,15 @@ Default Windows Sandbox images do not include Windows Terminal. Keep no-WT and
 with-WT Sandbox tests separate. Use
 `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` for the with-WT path; it
 uses local AppX packages from `outside\` when available, then falls back to
-`winget`, then to the official `microsoft/terminal` GitHub release.
+`winget`, then to the official `microsoft/terminal` GitHub release. When
+sideloading WT, install `Microsoft.UI.Xaml.2.8.<arch>.appx` before the WT
+msixbundle.
+
+When a Windows Sandbox run needs to stop, close the Windows Sandbox window and
+confirm the close dialog. Do not use `Stop-Process`, `taskkill`, `vmwp`,
+`vmmemWindowsSandbox`, or similar process-kill paths for normal Sandbox cleanup.
+Those processes are owned by the virtualization stack and killing them is the
+wrong control surface.
 
 ## Documentation Discipline
 

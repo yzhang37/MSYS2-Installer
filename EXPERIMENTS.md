@@ -550,5 +550,16 @@ Sandbox note:
 - The with-WT runner now has a third fallback: download the latest stable
   Windows Terminal `.msixbundle` from the official `microsoft/terminal` GitHub
   release and install it with `Add-AppxPackage`.
+- The first GitHub-download install then failed with `0x80073CF3`. Inspecting
+  the downloaded WT bundle showed the inner `AppxManifest.xml` depends on
+  `Microsoft.UI.Xaml.2.8` with minimum version `8.2305.5001.0`.
+- The with-WT runner now installs `Microsoft.UI.Xaml.2.8.<arch>.appx` first,
+  using a local `outside\` package if present or the latest official
+  `microsoft-ui-xaml` GitHub 2.8 release otherwise.
+- The GitHub releases API needed `per_page=100` to find older `v2.8.x`
+  releases because newer WinUI 3 releases dominate the first page. A known
+  official `v2.8.6` package URL is kept as fallback.
+- AppX installation failures now try to capture `Get-AppPackageLog` output into
+  the Sandbox logs.
 - If local package, `winget`, and GitHub download all fail, the with-WT Sandbox
   test fails clearly instead of pretending WT discovery was verified.

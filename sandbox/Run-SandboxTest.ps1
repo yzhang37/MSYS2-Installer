@@ -176,6 +176,90 @@ function Get-LatestWindowsTerminalBundleUrl {
     return [string]$asset.browser_download_url
 }
 
+function Get-TestPackageArchitectureName {
+    switch ($OsArchitecture) {
+        'X64' { return 'x64' }
+        'Arm64' { return 'arm64' }
+        default { throw "Unsupported architecture for WT AppX dependency test: $OsArchitecture" }
+    }
+}
+
+function Get-LatestMicrosoftUiXaml28PackageUrl {
+    $architecture = Get-TestPackageArchitectureName
+    Write-RunnerLog "Querying GitHub for latest Microsoft.UI.Xaml.2.8 $architecture package."
+
+    $releases = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/microsoft-ui-xaml/releases?per_page=100' -UseBasicParsing)
+    foreach ($release in $releases) {
+        if ([string]$release.tag_name -notmatch '^v2\.8') {
+            continue
+        }
+
+        $asset = @($release.assets |
+            Where-Object { $_.name -ieq "Microsoft.UI.Xaml.2.8.$architecture.appx" } |
+            Select-Object -First 1)
+
+        if ($asset) {
+            return [string]$asset.browser_download_url
+        }
+    }
+
+    $fallback = "https://github.com/microsoft/microsoft-ui-xaml/releases/download/v2.8.6/Microsoft.UI.Xaml.2.8.$architecture.appx"
+    Write-RunnerLog "Could not find Microsoft.UI.Xaml.2.8.$architecture.appx through the releases API; falling back to $fallback"
+    return $fallback
+}
+
+function Invoke-AppxInstallForTest {
+    param(
+        [string]$Path,
+        [string]$Label
+    )
+
+    Write-RunnerLog "Installing AppX package ($Label): $Path"
+    try {
+        Add-AppxPackage -Path $Path
+    } catch {
+        $message = $_.Exception.Message
+        if ($message -match 'ActivityId\]\s+([0-9a-fA-F-]+)') {
+            $activityId = $matches[1]
+            $logPath = Join-Path $HostLogsDir ("appx-$Label-$activityId.log" -replace '[^A-Za-z0-9_.-]', '-')
+            try {
+                Get-AppPackageLog -ActivityID $activityId *> $logPath
+                Write-RunnerLog "Captured AppX deployment log: $logPath"
+            } catch {
+                Write-RunnerLog "Could not capture AppX deployment log for $activityId`: $($_.Exception.Message)"
+            }
+        }
+        throw
+    }
+}
+
+function Install-WindowsTerminalDependenciesForTest {
+    if (Get-AppxPackage -Name 'Microsoft.UI.Xaml.2.8' -ErrorAction SilentlyContinue) {
+        Write-RunnerLog 'Microsoft.UI.Xaml.2.8 is already installed.'
+        return
+    }
+
+    $architecture = Get-TestPackageArchitectureName
+    $localDependency = $null
+    if (Test-Path -LiteralPath $PayloadOutsideDir) {
+        $localDependency = @(Get-ChildItem -LiteralPath $PayloadOutsideDir -File -Force |
+            Where-Object { $_.Name -ieq "Microsoft.UI.Xaml.2.8.$architecture.appx" } |
+            Select-Object -First 1)
+    }
+
+    if (-not $localDependency) {
+        New-Item -ItemType Directory -Force -Path $PayloadOutsideDir | Out-Null
+        $url = Get-LatestMicrosoftUiXaml28PackageUrl
+        $fileName = Split-Path -Leaf ([Uri]$url).AbsolutePath
+        $destination = Join-Path $PayloadOutsideDir $fileName
+        Write-RunnerLog "Downloading Microsoft.UI.Xaml.2.8 dependency: $fileName"
+        Invoke-WebRequest -Uri $url -OutFile $destination -UseBasicParsing
+        $localDependency = Get-Item -LiteralPath $destination
+    }
+
+    Invoke-AppxInstallForTest -Path $localDependency.FullName -Label 'Microsoft.UI.Xaml.2.8'
+}
+
 function Download-WindowsTerminalBundleForTest {
     New-Item -ItemType Directory -Force -Path $PayloadOutsideDir | Out-Null
     $url = Get-LatestWindowsTerminalBundleUrl
@@ -205,10 +289,12 @@ function Install-WindowsTerminalForTest {
             Sort-Object @{ Expression = { if ($_.Name -match 'WindowsTerminal|Microsoft\.Terminal|Microsoft\.WindowsTerminal') { 1 } else { 0 } } }, Name)
     }
 
-    if ($packages.Count -gt 0) {
-        foreach ($package in $packages) {
-            Write-RunnerLog "Installing AppX package for WT test: $($package.Name)"
-            Add-AppxPackage -Path $package.FullName
+    $terminalPackages = @($packages | Where-Object { $_.Name -match 'WindowsTerminal|Microsoft\.Terminal|Microsoft\.WindowsTerminal' })
+
+    if ($terminalPackages.Count -gt 0) {
+        Install-WindowsTerminalDependenciesForTest
+        foreach ($package in $terminalPackages) {
+            Invoke-AppxInstallForTest -Path $package.FullName -Label $package.BaseName
         }
     } elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
         Write-RunnerLog 'No local WT AppX package found; trying winget install Microsoft.WindowsTerminal.'
@@ -218,9 +304,9 @@ function Install-WindowsTerminalForTest {
         }
     } else {
         Write-RunnerLog 'No local WT package or winget.exe found; trying GitHub release download.'
+        Install-WindowsTerminalDependenciesForTest
         $downloaded = Download-WindowsTerminalBundleForTest
-        Write-RunnerLog "Installing downloaded WT package: $($downloaded.Name)"
-        Add-AppxPackage -Path $downloaded.FullName
+        Invoke-AppxInstallForTest -Path $downloaded.FullName -Label 'Microsoft.WindowsTerminal'
     }
 
     $terminalExe = Get-WindowsTerminalExecutableForTest
