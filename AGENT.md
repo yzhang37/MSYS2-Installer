@@ -82,6 +82,10 @@ Concrete shutdown procedure:
 - Confirm only the Windows Sandbox warning dialog. Scope UI Automation to that
   dialog and verify its title/content before invoking the localized
   confirmation button.
+- Do not trust `MainWindowHandle` or a single process-id scoped UI Automation
+  query as proof that the close dialog is gone. If the visible dialog is titled
+  `Windows Sandbox`, restore it and confirm it even when the owning process
+  relationship is not reported the way the harness expected.
 - Wait for `WindowsSandboxRemoteSession`, `WindowsSandboxServer`,
   `vmmemWindowsSandbox`, and related `vmwp` processes to exit naturally.
 - If the remote session window is gone but backend `vmmem`/`vmwp` processes

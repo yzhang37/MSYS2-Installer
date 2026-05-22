@@ -83,7 +83,10 @@ function Restore-NativeWindow {
 }
 
 function Get-SandboxTopLevelWindows {
-    param([int]$ExpectedProcessId)
+    param(
+        [int]$ExpectedProcessId,
+        [switch]$IncludeTitleFallback
+    )
 
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
@@ -93,10 +96,15 @@ function Get-SandboxTopLevelWindows {
         [System.Windows.Automation.ControlType]::Window
     )
 
-    @([System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+    $windows = @([System.Windows.Automation.AutomationElement]::RootElement.FindAll(
         [System.Windows.Automation.TreeScope]::Children,
         $windowCondition
-    ) | Where-Object { $_.Current.ProcessId -eq $ExpectedProcessId })
+    ))
+
+    @($windows | Where-Object {
+        $_.Current.ProcessId -eq $ExpectedProcessId -or
+        ($IncludeTitleFallback -and $_.Current.Name -eq 'Windows Sandbox')
+    })
 }
 
 function Restore-SandboxWindowsForProcess {
@@ -132,7 +140,7 @@ function Confirm-SandboxCloseDialog {
     )
 
     while ((Get-Date) -lt $deadline) {
-        foreach ($window in @(Get-SandboxTopLevelWindows -ExpectedProcessId $ExpectedProcessId)) {
+        foreach ($window in @(Get-SandboxTopLevelWindows -ExpectedProcessId $ExpectedProcessId -IncludeTitleFallback)) {
             [void](Restore-NativeWindow -Handle ([IntPtr]$window.Current.NativeWindowHandle))
 
             $buttonElements = @($window.FindAll(
@@ -161,13 +169,31 @@ function Confirm-SandboxCloseDialog {
             }
 
             $dialogText = ($names -join "`n")
-            if ($dialogText -notmatch 'Windows') {
+            $windowName = $window.Current.Name
+            if ($windowName -ne 'Windows Sandbox' -and $dialogText -notmatch 'Windows') {
+                continue
+            }
+
+            $hasCancelButton = @($buttonElements | Where-Object {
+                $_.Current.Name -match 'Cancel|No|\u53d6\u6d88|\u5426'
+            }).Count -gt 0
+            if (-not $hasCancelButton) {
                 continue
             }
 
             $button = @($buttonElements | Where-Object {
-                $_.Current.Name -notmatch 'Cancel|No'
+                $_.Current.Name -match '^(OK|Yes)$|\u786e\u5b9a|\u662f'
             } | Select-Object -First 1)
+            if ($button.Count -eq 0) {
+                $button = @($buttonElements | Where-Object {
+                    $_.Current.Name -notmatch 'Cancel|No|\u53d6\u6d88|\u5426'
+                } | Select-Object -First 1)
+            }
+            if ($button.Count -eq 0) {
+                $button = @($buttonElements | Where-Object {
+                    $_.Current.IsKeyboardFocusable
+                } | Select-Object -First 1)
+            }
             if ($button.Count -eq 0) {
                 $button = @($buttonElements | Select-Object -First 1)
             }

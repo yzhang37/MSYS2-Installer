@@ -751,3 +751,39 @@ Sandbox shutdown state:
 - No `Stop-Process`, `taskkill`, `vmwp`, or `vmmemWindowsSandbox` kill path was
   used. Further Sandbox runs are blocked until Windows naturally clears that
   instance or the user closes it from the UI/session.
+
+## 2026-05-22 - Visible Sandbox Close Dialog Missed By Harness
+
+Observation:
+
+- The user showed that the Windows Sandbox discard-confirmation dialog was still
+  visible on the desktop even though the harness had logged that it confirmed
+  the close dialog and a later process/UIA check had reported no top-level
+  Sandbox window.
+- The previous diagnosis was incomplete: `MainWindowHandle=0` and a
+  process-id-only UI Automation query were not sufficient proof that no
+  closeable Sandbox UI remained.
+
+Action:
+
+- A one-off UI Automation probe was scoped to the visible `Windows Sandbox`
+  dialog and invoked the confirmation button. This closed the visible dialog
+  without using `Stop-Process`, `taskkill`, `vmwp`, `vmmemWindowsSandbox`, or a
+  VM backend kill path.
+- The one-off probe accidentally used PowerShell's read-only `$PID` automatic
+  variable name in one place, which produced non-fatal errors. Future probes and
+  harness code must use names like `$targetProcessId` instead.
+- Updated the Sandbox close harness so confirmation lookup falls back to a
+  top-level window titled `Windows Sandbox`, restores it, and then invokes the
+  localized confirmation button after title/content checks. The matcher now
+  also requires a cancel/no button so it does not mistake the main Sandbox
+  window's title-bar close button for the confirmation dialog.
+- The first syntax-check command used `[ref]$errors` before defining `$errors`,
+  which produced a non-fatal PowerShell error. The check was rerun with
+  initialized `$tokens` and `$parseErrors` variables and passed.
+
+Result:
+
+- A follow-up process check showed no `WindowsSandboxRemoteSession`,
+  `WindowsSandboxServer`, `vmmemWindowsSandbox`, or `vmwp` processes remaining;
+  only the unrelated `vmmemCmZygote` process was present.
