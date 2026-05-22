@@ -1,6 +1,7 @@
 out/
 outside/
 logs/
+history.md
 sandbox/logs/
 sandbox/payload/
 sandbox/git-openssl-payload/

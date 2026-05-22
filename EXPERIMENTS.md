@@ -604,3 +604,22 @@ Result:
 
 - Future turns must update `EXPERIMENTS.md` before the final response, even
   when the only record is "no failed attempt".
+
+## 2026-05-21 - Remove Local History Scratch File
+
+Request:
+
+- Delete the large untracked `history.md` file and commit a cleanup.
+
+Action:
+
+- Removed `history.md` from the working tree.
+- Added `history.md` to `.gitignore` so future local transcript dumps do not
+  keep appearing as untracked project files.
+- This turn had no failed code-path experiment. The only trial detail was
+  confirming that `history.md` was untracked, so its deletion alone would not
+  be represented in Git history.
+
+Result:
+
+- The cleanup is represented by the `.gitignore` and experiment-log changes.
