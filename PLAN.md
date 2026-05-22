@@ -16,6 +16,7 @@ Windows Zsh Installer owns:
 - optional `zsh.cmd` shim managed by this installer
 - optional Windows Terminal profile integration managed as a shell integration,
   not as a hard dependency
+- optional Common Unix Tools features selected explicitly by the user
 - clean, restore, repair, modify, and status operations
 
 Installation principle:
@@ -39,6 +40,59 @@ Windows Zsh Installer does not own:
 - packages users later install with `pacman`
 - Git, Node, Python, build tools, or Unix utilities as first-class Windows apps
 - long-running background services
+
+## Optional Component Model
+
+The script layer should expose stable feature flags before the MSI exists. The
+MSI feature tree should map directly to these flags instead of duplicating
+installer behavior.
+
+Feature tree shape:
+
+```text
+Windows Zsh Installer
+  Zsh Prompt                         required
+  Windows Integration                optional
+    zsh command shim                 optional
+    Windows Terminal profile         optional
+    Explorer context menu            future optional
+    .sh association                  future optional
+  Common Unix Tools                  optional
+    Git                              optional
+    OpenSSH                          optional
+  Included MSYS2 runtime tools       base-owned, not removable in 0.1.x
+    curl / wget / OpenSSL            detected or repaired as runtime support
+```
+
+Script mapping:
+
+```text
+Install selected tools  -> install/restore -AddCommonTool git,openssh
+Modify add tools        -> modify -AddCommonTool git,openssh
+Modify remove tools     -> modify -RemoveCommonTool openssh
+Select all common tools -> -AddCommonTool all
+```
+
+Rules:
+
+- Common Unix Tools are not installed by default.
+- `modify` is the only normal operation that changes selected optional tools
+  after install.
+- `repair` must preserve the current optional tool selection and reinstall
+  missing selected packages if needed.
+- Removing a Common Unix Tools feature means removing the corresponding MSYS
+  package selection from this installer, not exposing a global package manager.
+- Do not expose a tool as a removable optional feature until Sandbox proves that
+  it is not owned by MSYS2's base package set.
+- Do not create global Windows PATH exposure for these tools unless a separate
+  explicit shim/PATH feature is selected.
+- Keep using MSYS packages for the 0.1.x Common Unix Tools set. Do not use
+  UCRT/MINGW Git for this feature while the `p11-kit` / `trust.exe`
+  `Program Files` issue remains unresolved.
+- `wget`, `curl`, OpenSSL, and CA certificates may be present because the MSYS2
+  base payload or package manager needs them. Treat them as base/runtime
+  support until separate package-ownership tests prove they can be safely
+  selected and removed.
 
 ## Done
 
@@ -76,6 +130,13 @@ Windows Zsh Installer does not own:
 - Verify in Windows Sandbox that the installer-owned runtime mounts keep
   ordinary-user temp writes out of `C:\Program Files\MSYS2` while preserving
   program directory protections.
+- Verify in Windows Sandbox that the no-Windows-Terminal path installs,
+  modifies, repairs, restores, and cleans without requiring Windows Terminal.
+- Verify in Windows Sandbox that the with-Windows-Terminal path can prepare a
+  missing Windows Terminal install for test, then exercise the optional
+  installer-owned profile fragment.
+- Harden `C:\ProgramData\WindowsZshInstaller` and its `bin` shim directory so
+  normal users cannot replace machine-level command shims.
 - Commit initial 0.1.3 version to Git.
 
 ## Current MVP 0.1.x
@@ -93,6 +154,8 @@ entry points.
 - Package release zip under `out/`, with `out/` ignored by Git.
 - Add a dedicated Windows Terminal Sandbox path that installs WT in Sandbox
   first, because default Windows Sandbox images do not include Windows Terminal.
+- Add script-level Common Unix Tools feature flags so the future MSI tree has a
+  deterministic backend.
 
 ## Blocking Runtime State Separation Audit
 
@@ -111,9 +174,12 @@ Known high-risk areas:
 - `/tmp` must not depend on ordinary users writing inside the machine install
   root. zsh here-doc temp files, Oh My Zsh metadata writes, and other shell
   operations need a user-writable temp location.
-- UCRT `ca-certificates` / `p11-kit extract` must be tested after install and
-  repair. A zero-byte or stale `ca-bundle.crt` makes UCRT `curl` and `git`
-  unusable.
+- UCRT/MINGW `ca-certificates` / `p11-kit extract` is a known risk when the
+  real root is under `Program Files`. In Sandbox, `p11-kit` split
+  `C:\Program Files\MSYS2\ucrt64\bin\trust.exe` at the space and failed with
+  `Files/MSYS2/ucrt64/bin/trust.exe is not a valid command`. Git for Windows can
+  hide the same class of issue by shipping a prebuilt `ca-bundle.crt`, but the
+  `p11-kit` refresh path itself is still not a reliable supported path here.
 - Installer logs must not default to `logs\` beside the script. Keep this
   invariant: logs should go to an explicit mutable location such as
   `%ProgramData%`, a caller-supplied path, or a temp fallback before elevation.
@@ -234,6 +300,36 @@ Implementation result, 0.1.8:
   with-WT runner also installs `Microsoft.UI.Xaml.2.8.<arch>.appx` first when
   sideloading WT, because the WT package depends on that framework.
 
+Implementation result, 2026-05-22:
+
+- The no-Windows-Terminal Sandbox matrix passed end to end.
+- The with-Windows-Terminal Sandbox matrix passed end to end after installing
+  Windows Terminal into Sandbox through the GitHub MSIX fallback path.
+- The test fixture now uses MSYS `git` for HTTPS package-preservation checks.
+  UCRT/MINGW `p11-kit extract` remains a documented risk under `Program Files`
+  and is not treated as a supported 0.1.x runtime path.
+- The optional shim directory ACL is hardened and verified so ordinary users
+  have read/execute only.
+- Remaining WT test debt: visually launch Windows Terminal and verify the
+  `Zsh Prompt` profile appears in the dropdown and opens interactively.
+
+Implementation result, 0.1.9:
+
+- Added script-level Common Unix Tools feature flags:
+  `-AddCommonTool` and `-RemoveCommonTool`.
+- `-AddCommonTool all` currently expands to the removable 0.1.x optional set:
+  `git` and `openssh`.
+- `install` and `restore` accept add selections but reject remove selections.
+- `modify` can add/remove selected Common Unix Tools.
+- `repair` preserves existing Common Unix Tools selections and reinstalls
+  missing selected packages.
+- Sandbox showed `wget` is owned by the MSYS2 `base` package set and cannot be
+  treated as a removable optional leaf.
+- Sandbox showed `openssh` cannot be removed while MSYS Git is installed,
+  because Git depends on OpenSSH. The test matrix now verifies OpenSSH
+  add/repair/remove before installing Git as the separate user pacman fixture.
+- No-WT and with-WT Sandbox matrices passed with the Common Unix Tools flow.
+
 ## MSI 0.2
 
 The MSI should call the same PowerShell logic instead of duplicating behavior.
@@ -253,6 +349,9 @@ MSI UI options:
 - required notice for the `C:\opt` compatibility layout
 - optional "Add zsh command to cmd.exe and PowerShell PATH"
 - optional "Add Windows Terminal profile"
+- optional "Common Unix Tools" feature tree:
+  Git and OpenSSH for 0.1.x; keep curl, wget, OpenSSL, and CA certificates as
+  base/runtime support until removability is proven
 - optional Windows Explorer integration, if implemented
 - optional `.sh` file association, if implemented
 
@@ -265,6 +364,8 @@ MSI requirements:
   do not rely on one-off language string mappings
 - never map MSI Repair to `restore`
 - never use MSI Repair to change optional feature selections
+- map MSI Modify feature changes to `modify -AddCommonTool` and
+  `modify -RemoveCommonTool`
 - preserve user HOME files
 - leave `C:\opt` in place on uninstall
 - keep Windows Terminal integration optional and non-fatal. MSI must succeed on
@@ -382,9 +483,12 @@ Minimum Sandbox checks:
 - HOME resolves to the Windows user profile
 - `/tmp` or the configured zsh temp prefix is writable by a normal user
 - Oh My Zsh or an equivalent compinit cache probe does not rebuild every launch
-- UCRT `curl` can access HTTPS after install
-- UCRT `git` can access HTTPS after installing Git with pacman
-- UCRT `ca-bundle.crt` exists and is non-empty after install/repair
+- MSYS `curl` can access HTTPS after install
+- MSYS `git` can access HTTPS after installing Git with pacman
+- `modify -AddCommonTool git` installs MSYS Git and records the feature state
+- `repair` preserves selected Common Unix Tools
+- `modify -RemoveCommonTool openssh` removes the selected feature and package
+- MSYS `ca-bundle.crt` exists and is non-empty after install/repair
 - `p11-kit extract` either succeeds or is explicitly not part of the supported
   runtime path
 - no installing-user home/cache files remain inside the machine MSYS2 root

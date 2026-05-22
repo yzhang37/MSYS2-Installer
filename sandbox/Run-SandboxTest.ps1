@@ -36,23 +36,25 @@ switch ($OsArchitecture) {
         $ExpectedOptLinkNames = @('x86_64', 'i386')
         $Msys2OptLinkName = 'x86_64'
         $Msys2Environment = 'ucrt64'
-        $GitPackageName = 'mingw-w64-ucrt-x86_64-git'
-        $GitExePath = 'C:\Program Files\MSYS2\ucrt64\bin\git.exe'
-        $Msys2PrefixPath = 'C:\Program Files\MSYS2\ucrt64'
+        $GitPackageName = 'git'
+        $GitExePath = 'C:\Program Files\MSYS2\usr\bin\git.exe'
     }
     'Arm64' {
         $ExpectedOptLinkNames = @('aarch64', 'x86_64', 'i386')
         $Msys2OptLinkName = 'aarch64'
         $Msys2Environment = 'clangarm64'
-        $GitPackageName = 'mingw-w64-clang-aarch64-git'
-        $GitExePath = 'C:\Program Files\MSYS2\clangarm64\bin\git.exe'
-        $Msys2PrefixPath = 'C:\Program Files\MSYS2\clangarm64'
+        $GitPackageName = 'git'
+        $GitExePath = 'C:\Program Files\MSYS2\usr\bin\git.exe'
     }
     default {
         throw "Unsupported sandbox OS architecture: $OsArchitecture"
     }
 }
-$CaBundlePath = Join-Path $Msys2PrefixPath 'etc\ssl\certs\ca-bundle.crt'
+$CaBundlePath = 'C:\Program Files\MSYS2\usr\ssl\certs\ca-bundle.crt'
+$CommonToolFeatureName = 'openssh'
+$CommonToolCommandName = 'ssh'
+$CommonToolVersionArguments = '-V 2>&1'
+$CommonToolExePath = 'C:\Program Files\MSYS2\usr\bin\ssh.exe'
 
 function Write-RunnerLog {
     param([string]$Message)
@@ -108,19 +110,19 @@ function Invoke-Msys2Command {
         [string]$LogName
     )
 
-    $bash = 'C:\Program Files\MSYS2\usr\bin\bash.exe'
-    if (-not (Test-Path -LiteralPath $bash)) {
-        throw "MSYS2 bash is missing: $bash"
+    $launcher = "C:\opt\$Msys2OptLinkName\MSYS2\msys2_shell.cmd"
+    if (-not (Test-Path -LiteralPath $launcher)) {
+        throw "MSYS2 launcher is missing: $launcher"
     }
 
     $logPath = Join-Path $HostLogsDir $LogName
-    Write-RunnerLog "Running MSYS2 command: $Command"
-    & $bash -lc $Command *> $logPath
+    Write-RunnerLog "Running MSYS2 launcher command: $Command"
+    & $launcher -defterm -here -no-start -use-full-path "-$Msys2Environment" -shell bash -lc $Command *> $logPath
     $exitCode = $LASTEXITCODE
-    Write-RunnerLog "MSYS2 command exited with $exitCode"
+    Write-RunnerLog "MSYS2 launcher command exited with $exitCode"
 
     if ($exitCode -ne 0) {
-        throw "MSYS2 command failed with exit code $exitCode. See $logPath."
+        throw "MSYS2 launcher command failed with exit code $exitCode. See $logPath."
     }
 }
 
@@ -133,7 +135,7 @@ function Invoke-ZshLauncherCommand {
     $launcher = "C:\opt\$Msys2OptLinkName\MSYS2\msys2_shell.cmd"
     $logPath = Join-Path $HostLogsDir $LogName
     Write-RunnerLog "Running zsh launcher command: $Command"
-    & $launcher -defterm -here -no-start "-$Msys2Environment" -shell zsh -lic $Command *> $logPath
+    & $launcher -defterm -here -no-start -use-full-path "-$Msys2Environment" -shell zsh -lic $Command *> $logPath
     $exitCode = $LASTEXITCODE
     Write-RunnerLog "zsh launcher command exited with $exitCode"
 
@@ -355,13 +357,13 @@ function Assert-ExtraGitPackage {
 
     if ($Expected) {
         $versionLog = Join-Path $HostLogsDir ("extra-git-version-{0}.log" -f (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-')))
-        & $GitExePath --version *> $versionLog
+        Invoke-ZshLauncherCommand -Command 'command -v git; git --version' -LogName (Split-Path -Leaf $versionLog)
         if ($LASTEXITCODE -ne 0) {
             throw "$Label Git version probe failed. See $versionLog."
         }
 
         $httpsLog = Join-Path $HostLogsDir ("extra-git-https-{0}.log" -f (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-')))
-        & $GitExePath ls-remote https://github.com/msys2/msys2-installer.git HEAD *> $httpsLog
+        Invoke-ZshLauncherCommand -Command 'git ls-remote https://github.com/msys2/msys2-installer.git HEAD' -LogName (Split-Path -Leaf $httpsLog)
         if ($LASTEXITCODE -ne 0) {
             throw "$Label Git HTTPS probe failed. See $httpsLog."
         }
@@ -389,6 +391,43 @@ function Assert-CurlHttps {
     Invoke-ZshLauncherCommand -Command 'command -v curl; curl --version; curl --fail --silent --show-error --location --max-time 60 --head https://github.com/' -LogName $logName
 }
 
+function Assert-CommonToolFeature {
+    param(
+        [bool]$Expected,
+        [string]$Label
+    )
+
+    $installState = 'C:\ProgramData\WindowsZshInstaller\install-state.json'
+    if (-not (Test-Path -LiteralPath $installState)) {
+        throw "$Label install state marker was not created."
+    }
+
+    $state = Get-Content -LiteralPath $installState -Raw | ConvertFrom-Json
+    if (-not $state.optionalFeatures.PSObject.Properties['commonTools']) {
+        throw "$Label install state is missing optionalFeatures.commonTools."
+    }
+    if (-not $state.optionalFeatures.commonTools.PSObject.Properties[$CommonToolFeatureName]) {
+        throw "$Label install state is missing common tool feature: $CommonToolFeatureName."
+    }
+    if ([bool]$state.optionalFeatures.commonTools.$CommonToolFeatureName -ne $Expected) {
+        throw "$Label common tool state for $CommonToolFeatureName does not match expected=$Expected."
+    }
+
+    $exists = Test-Path -LiteralPath $CommonToolExePath
+    Write-RunnerLog "$Label common tool path exists=$exists path=$CommonToolExePath"
+    if ($Expected -and -not $exists) {
+        throw "$Label expected common tool package to exist at $CommonToolExePath"
+    }
+    if (-not $Expected -and $exists) {
+        throw "$Label expected common tool package to be removed, but found $CommonToolExePath"
+    }
+
+    if ($Expected) {
+        $logName = "common-tool-{0}-{1}.log" -f $CommonToolFeatureName, (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-'))
+        Invoke-ZshLauncherCommand -Command "command -v $CommonToolCommandName; $CommonToolCommandName $CommonToolVersionArguments" -LogName $logName
+    }
+}
+
 function Assert-RuntimeMounts {
     $logName = 'runtime-mounts.log'
     $bash = 'C:\Program Files\MSYS2\usr\bin\bash.exe'
@@ -405,7 +444,7 @@ function Assert-RuntimeMounts {
 
     $mountText = ($mountOutput | ForEach-Object { [string]$_ }) -join "`n"
     foreach ($mountPoint in @('/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue')) {
-        $pattern = '\son\s+' + [regex]::Escape($mountPoint) + '\s+type\s+usertemp\b'
+        $pattern = '\son\s+' + [regex]::Escape($mountPoint) + '\s+type\s+\S+\s+\([^)]*\busertemp\b'
         if ($mountText -notmatch $pattern) {
             throw "Missing usertemp mount for $mountPoint. See $logPath."
         }
@@ -432,15 +471,12 @@ function Assert-ShimDirectoryAcl {
     }
 
     $acl = Get-Acl -LiteralPath $shimRoot
-    $writeRights = [System.Security.AccessControl.FileSystemRights]::Write `
-        -bor [System.Security.AccessControl.FileSystemRights]::Modify `
-        -bor [System.Security.AccessControl.FileSystemRights]::FullControl `
-        -bor [System.Security.AccessControl.FileSystemRights]::CreateFiles `
+    $writeRights = [System.Security.AccessControl.FileSystemRights]::WriteData `
         -bor [System.Security.AccessControl.FileSystemRights]::AppendData `
-        -bor [System.Security.AccessControl.FileSystemRights]::WriteData `
         -bor [System.Security.AccessControl.FileSystemRights]::WriteAttributes `
         -bor [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes `
         -bor [System.Security.AccessControl.FileSystemRights]::Delete `
+        -bor [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles `
         -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions `
         -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership
     $ordinaryUserPatterns = @(
@@ -667,6 +703,19 @@ try {
     Invoke-InstallerAction 'install'
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Assert-CurlHttps -Label 'after-install'
+
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommonTool', $CommonToolFeatureName)
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-CommonToolFeature -Expected $true -Label 'after-common-tool-add'
+
+    Invoke-InstallerAction 'repair'
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-CommonToolFeature -Expected $true -Label 'after-common-tool-repair'
+
+    Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveCommonTool', $CommonToolFeatureName)
+    Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-CommonToolFeature -Expected $false -Label 'after-common-tool-remove'
+
     Install-ExtraGitPackage
     Assert-ExtraGitPackage -Expected $true -Label 'after-pacman-install'
     Assert-CaBundle -Label 'after-pacman-install'
@@ -698,6 +747,7 @@ try {
 
     Invoke-InstallerAction 'restore'
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-CommonToolFeature -Expected $false -Label 'after-restore'
     Assert-ExtraGitPackage -Expected $false -Label 'after-restore'
     Invoke-InstallerAction 'status'
 

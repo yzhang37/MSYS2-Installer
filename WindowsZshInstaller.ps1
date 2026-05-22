@@ -12,7 +12,9 @@ param(
     [switch]$AddCommandShim,
     [switch]$RemoveCommandShim,
     [switch]$AddWindowsTerminalProfile,
-    [switch]$RemoveWindowsTerminalProfile
+    [switch]$RemoveWindowsTerminalProfile,
+    [string[]]$AddCommonTool = @(),
+    [string[]]$RemoveCommonTool = @()
 )
 
 Set-StrictMode -Version 2.0
@@ -31,7 +33,7 @@ $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
 $Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.8'
+$Script:InstallerVersion = '0.1.9'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
@@ -53,6 +55,20 @@ $Script:WindowsTerminalFragmentPath = Join-Path $Script:WindowsTerminalFragmentR
 $Script:WindowsTerminalFragmentNamespaceGuid = [Guid]'{f65ddb7e-706b-4499-8a50-40313caf510a}'
 $Script:WindowsTerminalProfileName = 'Zsh Prompt'
 $Script:MachineEnvironmentKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$Script:CommonToolFeatureOrder = @('git', 'openssh')
+$Script:CommonToolFeatures = [ordered]@{
+    git = [pscustomobject]@{
+        DisplayName = 'Git'
+        Packages = @('git')
+        Commands = @('git')
+    }
+    openssh = [pscustomobject]@{
+        DisplayName = 'OpenSSH'
+        Packages = @('openssh')
+        Commands = @('ssh', 'ssh-keygen', 'scp', 'sftp')
+    }
+}
+$Script:CommonToolSelectionOverrides = @{}
 
 function Initialize-KnownFolderApi {
     if ('KnownFolderNative' -as [type]) {
@@ -334,6 +350,14 @@ function Restart-ElevatedIfNeeded {
     if ($RemoveCommandShim) { $args += '-RemoveCommandShim' }
     if ($AddWindowsTerminalProfile) { $args += '-AddWindowsTerminalProfile' }
     if ($RemoveWindowsTerminalProfile) { $args += '-RemoveWindowsTerminalProfile' }
+    foreach ($tool in $AddCommonTool) {
+        $args += '-AddCommonTool'
+        $args += $tool
+    }
+    foreach ($tool in $RemoveCommonTool) {
+        $args += '-RemoveCommonTool'
+        $args += $tool
+    }
 
     $process = Start-Process -FilePath $powershell -ArgumentList $args -Verb RunAs -Wait -PassThru
     exit $process.ExitCode
@@ -596,6 +620,35 @@ function Remove-MachinePathEntry {
     }
 }
 
+function New-DirectoryAccessRule {
+    param(
+        [string]$Sid,
+        [System.Security.AccessControl.FileSystemRights]$Rights
+    )
+
+    $identity = [System.Security.Principal.SecurityIdentifier]::new($Sid)
+    return [System.Security.AccessControl.FileSystemAccessRule]::new(
+        $identity,
+        $Rights,
+        [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+}
+
+function Set-MachineDataDirectoryAcl {
+    param([string]$Path)
+
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-18' -Rights ([System.Security.AccessControl.FileSystemRights]::FullControl)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-32-544' -Rights ([System.Security.AccessControl.FileSystemRights]::FullControl)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-32-545' -Rights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
 function Invoke-LoggedProcess {
     param(
         [string]$FilePath,
@@ -622,6 +675,170 @@ function Invoke-LoggedProcess {
 
     if ($exitCode -ne 0) {
         Stop-WithMessage "$FilePath failed with exit code $exitCode."
+    }
+}
+
+function Resolve-CommonToolNames {
+    param([string[]]$Names)
+
+    $resolved = [System.Collections.Generic.List[string]]::new()
+    foreach ($rawName in @($Names)) {
+        if ([string]::IsNullOrWhiteSpace($rawName)) {
+            continue
+        }
+
+        foreach ($name in ([string]$rawName -split ',')) {
+            if ([string]::IsNullOrWhiteSpace($name)) {
+                continue
+            }
+
+            $normalized = $name.Trim().ToLowerInvariant()
+            if ($normalized -eq 'all') {
+                foreach ($toolName in $Script:CommonToolFeatureOrder) {
+                    if (-not $resolved.Contains($toolName)) {
+                        $resolved.Add($toolName)
+                    }
+                }
+                continue
+            }
+
+            if (-not $Script:CommonToolFeatures.Contains($normalized)) {
+                Stop-WithMessage "Unknown common tool feature: $name."
+            }
+            if (-not $resolved.Contains($normalized)) {
+                $resolved.Add($normalized)
+            }
+        }
+    }
+
+    return $resolved.ToArray()
+}
+
+function Get-CommonToolPackages {
+    param([string[]]$Names)
+
+    $packages = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @($Names)) {
+        $feature = $Script:CommonToolFeatures[$name]
+        foreach ($package in @($feature.Packages)) {
+            if ($package -notmatch '^[A-Za-z0-9@._+-]+$') {
+                Stop-WithMessage "Refusing unsafe pacman package name: $package."
+            }
+            if (-not $packages.Contains($package)) {
+                $packages.Add($package)
+            }
+        }
+    }
+
+    return $packages.ToArray()
+}
+
+function Invoke-Msys2BashCommand {
+    param(
+        [string]$Command,
+        [string]$Phase
+    )
+
+    $bash = Join-Path $Script:Msys2Root 'usr\bin\bash.exe'
+    if (-not (Test-Path -LiteralPath $bash)) {
+        Stop-WithMessage "MSYS2 bash is not available: $bash."
+    }
+    Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', $Command) -Phase $Phase
+}
+
+function Install-CommonToolFeatures {
+    param([string[]]$Names)
+
+    $featureNames = @(Resolve-CommonToolNames $Names)
+    if ($featureNames.Count -eq 0) {
+        return
+    }
+
+    $packages = @(Get-CommonToolPackages $featureNames)
+    if ($packages.Count -eq 0) {
+        return
+    }
+
+    Invoke-Msys2BashCommand -Command ('pacman -S --needed --noconfirm ' + ($packages -join ' ')) -Phase 'packages'
+    foreach ($name in $featureNames) {
+        $Script:CommonToolSelectionOverrides[$name] = $true
+    }
+}
+
+function Remove-CommonToolFeatures {
+    param([string[]]$Names)
+
+    $featureNames = @(Resolve-CommonToolNames $Names)
+    if ($featureNames.Count -eq 0) {
+        return
+    }
+
+    $packages = @(Get-CommonToolPackages $featureNames)
+    if ($packages.Count -gt 0) {
+        foreach ($package in $packages) {
+            $command = "if pacman -Qq $package >/dev/null 2>&1; then pacman -Rns --noconfirm $package; else echo 'Common tool package $package is not installed.'; fi"
+            Invoke-Msys2BashCommand -Command $command -Phase 'packages'
+        }
+    }
+
+    foreach ($name in $featureNames) {
+        $Script:CommonToolSelectionOverrides[$name] = $false
+    }
+}
+
+function Get-CommonToolSelectionForState {
+    $selection = [ordered]@{}
+    foreach ($name in $Script:CommonToolFeatureOrder) {
+        $selection[$name] = $false
+    }
+
+    $existing = Get-InstallState
+    if ($existing -and
+        $existing.PSObject.Properties['optionalFeatures'] -and
+        $existing.optionalFeatures -and
+        $existing.optionalFeatures.PSObject.Properties['commonTools'] -and
+        $existing.optionalFeatures.commonTools) {
+        foreach ($name in $Script:CommonToolFeatureOrder) {
+            if ($existing.optionalFeatures.commonTools.PSObject.Properties[$name]) {
+                $selection[$name] = [bool]$existing.optionalFeatures.commonTools.$name
+            }
+        }
+    }
+
+    foreach ($name in $Script:CommonToolSelectionOverrides.Keys) {
+        $selection[$name] = [bool]$Script:CommonToolSelectionOverrides[$name]
+    }
+
+    return $selection
+}
+
+function Get-SelectedCommonToolNames {
+    $selection = Get-CommonToolSelectionForState
+    $selected = @()
+    foreach ($name in $Script:CommonToolFeatureOrder) {
+        if ([bool]$selection[$name]) {
+            $selected += $name
+        }
+    }
+    return $selected
+}
+
+function Test-AnyOptionalFeatureSwitch {
+    return ($AddCommandShim -or
+        $RemoveCommandShim -or
+        $AddWindowsTerminalProfile -or
+        $RemoveWindowsTerminalProfile -or
+        @($AddCommonTool).Count -gt 0 -or
+        @($RemoveCommonTool).Count -gt 0)
+}
+
+function Assert-CommonToolRequestIsConsistent {
+    $addNames = @(Resolve-CommonToolNames $AddCommonTool)
+    $removeNames = @(Resolve-CommonToolNames $RemoveCommonTool)
+    foreach ($name in $addNames) {
+        if ($removeNames -contains $name) {
+            Stop-WithMessage "Cannot both add and remove common tool feature: $name."
+        }
     }
 }
 
@@ -815,7 +1032,8 @@ function Remove-ZshShortcut {
 }
 
 function New-ZshShim {
-    New-Item -ItemType Directory -Force -Path $Script:ShimRoot | Out-Null
+    Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
+    Set-MachineDataDirectoryAcl -Path $Script:ShimRoot
 
     $launcher = Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd'
     if (-not (Test-Path -LiteralPath $launcher)) {
@@ -1013,7 +1231,7 @@ function Get-InstallState {
 }
 
 function Write-InstallState {
-    New-Item -ItemType Directory -Force -Path $Script:ProductDataRoot | Out-Null
+    Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
 
     $existing = Get-InstallState
     $installedAt = [DateTimeOffset]::Now.ToString('o')
@@ -1034,6 +1252,7 @@ function Write-InstallState {
         optionalFeatures = [ordered]@{
             commandShim = Test-ZshShimConfigured
             windowsTerminalProfile = Test-WindowsTerminalProfileConfigured
+            commonTools = Get-CommonToolSelectionForState
         }
     }
 
@@ -1186,12 +1405,18 @@ function Assert-Msys2Installed {
 function Invoke-Install {
     Write-InstallerEvent -Type start -Phase 'install' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion install started."
     Restart-ElevatedIfNeeded
-    if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile) {
+    Assert-CommonToolRequestIsConsistent
+    if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile -or @($RemoveCommonTool).Count -gt 0) {
         Stop-WithMessage 'install does not accept remove switches. Use modify after install.'
     }
 
     Invoke-Step -Phase 'opt' -Percent 10 -Message 'Preparing C:\opt layout.' -Block { Ensure-OptLayout }
     Invoke-Step -Phase 'msys2' -Percent 30 -Message 'Installing MSYS2.' -Block { Install-Msys2 }
+    if (@($AddCommonTool).Count -gt 0) {
+        Invoke-Step -Phase 'packages' -Percent 65 -Message 'Installing optional common Unix tools.' -Block { Install-CommonToolFeatures -Names $AddCommonTool }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping optional common Unix tools.'
+    }
     Invoke-Step -Phase 'config' -Percent 75 -Message 'Configuring MSYS2 and zsh.' -Block {
         Set-DbHomeWindows
         Set-UserRuntimeMounts
@@ -1228,7 +1453,7 @@ function Invoke-Clean {
 function Invoke-Repair {
     Write-InstallerEvent -Type start -Phase 'repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion repair started."
     Restart-ElevatedIfNeeded
-    if ($AddCommandShim -or $RemoveCommandShim -or $AddWindowsTerminalProfile -or $RemoveWindowsTerminalProfile) {
+    if (Test-AnyOptionalFeatureSwitch) {
         Stop-WithMessage 'repair does not change optional feature selections. Use modify to add or remove optional features.'
     }
 
@@ -1250,6 +1475,12 @@ function Invoke-Repair {
     } else {
         Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message 'Optional Windows Terminal profile fragment is not configured; leaving it disabled.'
     }
+    $selectedCommonTools = @(Get-SelectedCommonToolNames)
+    if ($selectedCommonTools.Count -gt 0) {
+        Invoke-Step -Phase 'packages' -Percent 96 -Message 'Repairing selected optional common Unix tools.' -Block { Install-CommonToolFeatures -Names $selectedCommonTools }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'No optional common Unix tools are selected; leaving them disabled.'
+    }
     Invoke-Step -Phase 'state' -Percent 98 -Message 'Refreshing installed-version state.' -Block { Write-InstallState }
     Write-InstallerEvent -Type complete -Phase 'repair' -Percent 100 -Message 'Repair completed.'
 }
@@ -1258,18 +1489,25 @@ function Invoke-Modify {
     Write-InstallerEvent -Type start -Phase 'modify' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion modify started."
     Restart-ElevatedIfNeeded
 
+    Assert-CommonToolRequestIsConsistent
     if ($AddCommandShim -and $RemoveCommandShim) {
         Stop-WithMessage 'modify cannot use both -AddCommandShim and -RemoveCommandShim.'
     }
     if ($AddWindowsTerminalProfile -and $RemoveWindowsTerminalProfile) {
         Stop-WithMessage 'modify cannot use both -AddWindowsTerminalProfile and -RemoveWindowsTerminalProfile.'
     }
-    if (-not $AddCommandShim -and -not $RemoveCommandShim -and -not $AddWindowsTerminalProfile -and -not $RemoveWindowsTerminalProfile) {
-        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim or -AddWindowsTerminalProfile.'
+    if (-not (Test-AnyOptionalFeatureSwitch)) {
+        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim, -AddWindowsTerminalProfile, or -AddCommonTool.'
     }
 
     Invoke-Step -Phase 'config' -Percent 30 -Message 'Checking MSYS2 before modifying optional features.' -Block { Assert-Msys2Installed }
 
+    if (@($AddCommonTool).Count -gt 0) {
+        Invoke-Step -Phase 'packages' -Percent 60 -Message 'Installing optional common Unix tools.' -Block { Install-CommonToolFeatures -Names $AddCommonTool }
+    }
+    if (@($RemoveCommonTool).Count -gt 0) {
+        Invoke-Step -Phase 'packages' -Percent 60 -Message 'Removing optional common Unix tools.' -Block { Remove-CommonToolFeatures -Names $RemoveCommonTool }
+    }
     if ($AddCommandShim) {
         Invoke-Step -Phase 'path' -Percent 70 -Message 'Creating optional command-line zsh shim.' -Block { New-ZshShim }
     }
@@ -1289,7 +1527,7 @@ function Invoke-Modify {
 
 function Invoke-UserRepair {
     Write-InstallerEvent -Type start -Phase 'user-repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion user-repair started."
-    if ($AddCommandShim -or $RemoveCommandShim -or $AddWindowsTerminalProfile -or $RemoveWindowsTerminalProfile) {
+    if (Test-AnyOptionalFeatureSwitch) {
         Stop-WithMessage 'user-repair does not accept optional feature switches.'
     }
 
@@ -1319,6 +1557,9 @@ function Invoke-Status {
         RemoveCommandShimRequested = [bool]$RemoveCommandShim
         AddWindowsTerminalProfileRequested = [bool]$AddWindowsTerminalProfile
         RemoveWindowsTerminalProfileRequested = [bool]$RemoveWindowsTerminalProfile
+        AddCommonToolRequested = @(Resolve-CommonToolNames $AddCommonTool)
+        RemoveCommonToolRequested = @(Resolve-CommonToolNames $RemoveCommonTool)
+        CommonToolFeatures = $Script:CommonToolFeatures
         OSArchitecture = $Script:OSArchitecture
         Msys2PayloadFile = $Script:Msys2PayloadFile
         Msys2Environment = $Script:Msys2Environment
@@ -1345,7 +1586,7 @@ function Invoke-Status {
         ProgressPath = $Script:ProgressPath
     }
 
-    $json = $items | ConvertTo-Json
+    $json = $items | ConvertTo-Json -Depth 8
     Add-Content -LiteralPath $Script:LogPath -Value $json -Encoding UTF8
     if (-not $Quiet) {
         Write-Host $json
@@ -1363,7 +1604,8 @@ try {
         'restore' {
             Write-InstallerEvent -Type start -Phase 'restore' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion restore started."
             Restart-ElevatedIfNeeded
-            if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile) {
+            Assert-CommonToolRequestIsConsistent
+            if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile -or @($RemoveCommonTool).Count -gt 0) {
                 Stop-WithMessage 'restore does not accept remove switches.'
             }
             Invoke-Clean

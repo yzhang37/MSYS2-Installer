@@ -98,6 +98,27 @@ Enable WT profile  -> WindowsZshInstaller.ps1 modify -Quiet -AddWindowsTerminalP
 Disable WT profile -> WindowsZshInstaller.ps1 modify -Quiet -RemoveWindowsTerminalProfile
 ```
 
+Common Unix Tools should be exposed as a feature tree, but only for tools that
+are proven removable outside the MSYS2 base package set. In 0.1.x the removable
+set is:
+
+```text
+Git
+OpenSSH
+```
+
+MSI mapping:
+
+```text
+Enable selected tools  -> WindowsZshInstaller.ps1 modify -Quiet -AddCommonTool git,openssh
+Disable selected tools -> WindowsZshInstaller.ps1 modify -Quiet -RemoveCommonTool openssh
+```
+
+`-AddCommonTool all` maps to the current removable set. Do not expose curl,
+wget, OpenSSL, or CA certificates as removable MSI leaves until package
+ownership tests prove they can be safely uninstalled; they may be base/runtime
+support for MSYS2 itself.
+
 Uninstall always calls `clean` and removes the shim if it exists.
 
 MSI Repair should be non-destructive. It should recreate `Zsh Prompt.lnk`,

@@ -215,6 +215,25 @@ To remove the optional Windows Terminal profile fragment later:
 .\WindowsZshInstaller.ps1 modify -RemoveWindowsTerminalProfile
 ```
 
+To install optional Common Unix Tools:
+
+```powershell
+.\WindowsZshInstaller.ps1 install -AddCommonTool git,openssh
+.\WindowsZshInstaller.ps1 restore -AddCommonTool all
+.\WindowsZshInstaller.ps1 modify -AddCommonTool git
+```
+
+To remove an optional Common Unix Tools feature later:
+
+```powershell
+.\WindowsZshInstaller.ps1 modify -RemoveCommonTool openssh
+```
+
+`all` currently means the removable 0.1.x Common Unix Tools set: `git` and
+`openssh`. Tools such as `curl`, `wget`, OpenSSL, and CA certificates can be
+part of the MSYS2 base/runtime set, so they are not exposed as removable
+optional leaves yet.
+
 `repair` does not change optional feature selections. If the command shim or
 Windows Terminal profile fragment is already configured, `repair` refreshes it;
 if an optional feature is not configured, `repair` leaves it disabled.

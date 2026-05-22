@@ -816,3 +816,293 @@ Result:
 - The remaining risk is verification debt, especially a clean no-WT full matrix
   run and a with-WT run that proves the fragment is actually loaded by Windows
   Terminal.
+
+## 2026-05-22 - No-WT Sandbox Runtime Mount Assertion False Negative
+
+Goal:
+
+- Rerun the no-Windows-Terminal Sandbox matrix after the runtime-mount shell
+  loop and Sandbox-close fixes.
+
+Observation:
+
+- The Sandbox run reached install and closed cleanly through the normal Sandbox
+  close dialog.
+- The matrix failed in `Assert-RuntimeMounts` with "Missing usertemp mount for
+  /tmp".
+- `runtime-mounts.log` showed that all four paths were actually mounted through
+  `usertemp`:
+  `/tmp`, `/var/tmp`, `/dev/shm`, and `/dev/mqueue`.
+
+Cause:
+
+- The assertion expected the filesystem type itself to be `usertemp`, but MSYS2
+  reports these mounts as `type ntfs (...,usertemp)`.
+
+Action:
+
+- Updated the mount assertion to match `usertemp` inside the mount options
+  instead of expecting `type usertemp`.
+
+## 2026-05-22 - Pacman Git CA Failure From Real Program Files Launch Path
+
+Goal:
+
+- Continue the no-Windows-Terminal Sandbox matrix after fixing the runtime mount
+  assertion.
+
+Observation:
+
+- The runtime mount assertion passed.
+- The Sandbox then installed `mingw-w64-ucrt-x86_64-git` as the extra pacman
+  fixture.
+- During `mingw-w64-ucrt-x86_64-ca-certificates` installation, `p11-kit`
+  printed repeated errors like:
+  `Files/MSYS2/ucrt64/bin/trust.exe is not a valid command`.
+- A follow-up UCRT Git HTTPS probe failed with:
+  `error adding trust anchors from file: C:/Program Files/MSYS2/ucrt64/etc/ssl/certs/ca-bundle.crt`.
+
+Cause:
+
+- The Sandbox test was installing pacman packages by launching
+  `C:\Program Files\MSYS2\usr\bin\bash.exe` directly, and then probing Git by
+  launching `C:\Program Files\MSYS2\ucrt64\bin\git.exe` directly. That is not
+  the product's user-facing launch path, which goes through
+  `C:\opt\<arch>\MSYS2\msys2_shell.cmd`.
+
+Action:
+
+- Updated the Sandbox test helper so pacman fixture installation and Git HTTPS
+  probes go through the same opt-based MSYS2 launcher as the installed shortcut
+  and optional `zsh.cmd`.
+
+Follow-up:
+
+- Rerunning through the opt-based launcher did not fix the UCRT Git HTTPS
+  failure. `p11-kit` still failed while installing
+  `mingw-w64-ucrt-x86_64-ca-certificates`, and UCRT Git still attempted to read
+  `C:/Program Files/MSYS2/ucrt64/etc/ssl/certs/ca-bundle.crt`.
+- The user pointed out that Git for Windows shows the same class of hidden
+  problem: it normally works because it ships a correctly sized prebuilt
+  `ca-bundle.crt`, but a later `p11-kit` refresh path that calls `trust.exe` can
+  still collapse under `Program Files`.
+
+Decision:
+
+- Do not treat UCRT/MINGW `p11-kit extract` as a supported 0.1.x runtime path.
+- Keep the package-preservation fixture on the MSYS `git` package instead of the
+  UCRT/MINGW Git package. The installer is a zsh prompt installer, not a repair
+  layer for native-toolchain CA bundle generation.
+
+## 2026-05-22 - Shim ACL Assertion False Positive
+
+Goal:
+
+- Rerun the no-Windows-Terminal Sandbox matrix with the MSYS `git` fixture.
+
+Observation:
+
+- The matrix advanced past MSYS Git installation and HTTPS checks.
+- It failed while checking the optional `zsh.cmd` shim directory ACL:
+  `BUILTIN\Users: ReadAndExecute, Synchronize` was reported as write-like.
+
+Cause:
+
+- The ACL assertion included composite rights such as `Modify` and
+  `FullControl` in a bitmask. Those composites overlap with ordinary read
+  rights, so a normal read/execute ACE was falsely treated as write access.
+
+Action:
+
+- Reduced the dangerous-rights mask to direct write/delete/permission-changing
+  bits only: `WriteData`, `AppendData`, write attributes, delete, change
+  permissions, and take ownership.
+
+Follow-up:
+
+- The next Sandbox run failed with a real product ACL issue:
+  `BUILTIN\Users: Write` on `C:\ProgramData\WindowsZshInstaller\bin`.
+- This means the optional `zsh.cmd` shim directory could be modified by normal
+  users if it inherited a permissive ProgramData ACL.
+
+Action:
+
+- Added installer ACL hardening for `C:\ProgramData\WindowsZshInstaller` and
+  `C:\ProgramData\WindowsZshInstaller\bin`: SYSTEM and Administrators get full
+  control, while BUILTIN\Users gets read/execute only.
+
+## 2026-05-22 - No-WT And With-WT Sandbox Matrices Passed
+
+Goal:
+
+- Continue the pending Sandbox matrix, including the path where Windows
+  Terminal is not present by default and the path where Windows Terminal must be
+  prepared inside Sandbox.
+
+No-WT result:
+
+- `sandbox\Start-SandboxTest.ps1 -CloseOnResult` passed.
+- The matrix covered install, modify, repair, restore, MSYS curl HTTPS, MSYS
+  git HTTPS after pacman install, optional `zsh.cmd`, optional Windows Terminal
+  fragment state, runtime mounts, CA bundle presence, and shim ACL hardening.
+- Sandbox closed cleanly through the UI close-confirmation path.
+
+With-WT result:
+
+- `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal -CloseOnResult` passed.
+- Sandbox did not have Windows Terminal, Store login, or winget available.
+- The test helper first looked for an existing `wt.exe` / AppX install, then
+  local packages under `outside`, then winget, and finally used the GitHub MSIX
+  fallback path.
+- The successful fallback downloaded and installed
+  `Microsoft.UI.Xaml.2.8.x64.appx` and the Windows Terminal
+  `Microsoft.WindowsTerminal_1.24.11321.0_8wekyb3d8bbwe.msixbundle`.
+- After install, `wt.exe` was available through the user's WindowsApps alias,
+  and the installer-managed Windows Terminal fragment state was exercised
+  through modify, repair, remove, and restore.
+- Sandbox closed cleanly through the UI close-confirmation path.
+
+Caveat:
+
+- This verifies installing Windows Terminal into Sandbox and verifying the
+  installer-owned fragment/state files. It does not yet visually launch Windows
+  Terminal and assert that the `Zsh Prompt` profile appears in the dropdown and
+  opens interactively.
+
+## 2026-05-22 - PLAN Completion Review
+
+Goal:
+
+- Answer which `PLAN.md` items are already complete without relying on memory.
+
+Observation:
+
+- `PLAN.md` already had completed implementation notes under `Done`,
+  `Sandbox result`, and `Implementation result`.
+- The latest no-WT and with-WT Sandbox pass results were present in
+  `EXPERIMENTS.md` but were not yet summarized in the `Done` list.
+
+Action:
+
+- Updated `PLAN.md` so the newly completed no-WT matrix, with-WT matrix, and
+  shim ACL hardening are reflected in the completed-work summary.
+- No failed command or runtime experiment occurred in this review pass.
+
+## 2026-05-22 - Optional Common Tools Product Boundary
+
+Goal:
+
+- Evaluate whether install/modify should offer optional common Unix tools such
+  as Git, curl, wget, OpenSSH, ssh-keygen, and OpenSSL.
+
+Observation:
+
+- The base product goal is still a clean zsh prompt, not a general Windows
+  package manager.
+- Real user workflows such as Oh My Zsh benefit from `git`, and network
+  bootstrap commands often expect `curl`, `wget`, `ssh`, and `ssh-keygen`.
+- Windows may already provide `curl.exe` and OpenSSH through System32, and the
+  launcher uses `-use-full-path`, but that does not guarantee consistent MSYS
+  semantics inside zsh.
+- Installing UCRT/MINGW native Git exposed the `p11-kit` / `trust.exe` path
+  issue under `Program Files`; the safer 0.1.x fixture is MSYS `git`.
+
+Decision direction:
+
+- Do not install common tools by default.
+- Consider a future optional "Common Unix tools" component set for install and
+  modify, using pacman packages explicitly selected by the user.
+- Keep each tool or tool group independently selectable, and record selected
+  optional features in install state so `repair` preserves choices while
+  `modify` changes them.
+- Avoid exposing all tool binaries globally through PATH by default. If Windows
+  command access is needed, use explicit shims as separate advanced options.
+
+## 2026-05-22 - MSI Feature Tree For Optional Tools
+
+Goal:
+
+- Evaluate the user's point that MSI already has a tree-style feature selector
+  suitable for optional common tools.
+
+Observation:
+
+- MSI feature trees are a good UI match for optional tool groups.
+- The UI is not the hard part. The hard part is mapping each MSI feature to
+  deterministic installer state, pacman package operations, repair behavior,
+  modify behavior, and uninstall/restore behavior.
+
+Decision direction:
+
+- Model optional common tools as MSI features and script-level feature flags.
+- Keep the feature tree declarative: selecting a feature records intent and
+  invokes pacman for the corresponding package set.
+- `repair` must reinstall/fix already-selected features only.
+- `modify` is the only operation that changes feature selection.
+- Feature selection must not imply global PATH exposure unless a separate shim
+  or PATH feature is selected.
+
+## 2026-05-22 - Common Unix Tools Script Feature Implementation
+
+Goal:
+
+- Start implementing the MSI feature-tree backend at the script layer.
+
+Action:
+
+- Added `-AddCommonTool` and `-RemoveCommonTool` parameters.
+- Added `all` expansion for the current Common Unix Tools set.
+- Added install-state persistence under `optionalFeatures.commonTools`.
+- Made `install` and `restore` accept add selections but reject remove
+  selections.
+- Made `modify` add/remove selected Common Unix Tools.
+- Made `repair` preserve existing Common Unix Tools selections and reinstall
+  missing selected packages.
+
+Trial notes:
+
+- First local status probe failed because `-AddCommonTool git,wget` arrived as
+  a single `git,wget` string when called as a native process. Removed
+  `ValidateSet` and added explicit comma parsing.
+- First Sandbox run failed in `repair` because no selected common tools returned
+  `$null`, and `StrictMode` rejected `.Count`. Wrapped common-tool result values
+  in arrays.
+- Second Sandbox run reached common-tool removal but the bash one-liner used
+  nested `$pkg` variables and quoting that did not survive the PowerShell to
+  `bash -lc` boundary. Replaced it with one simple package removal command per
+  package.
+- Third Sandbox run showed `wget` is owned by the MSYS2 `base` package set:
+  removing it breaks dependency `wget` required by `base`. Decision: do not
+  expose `wget` as a removable 0.1.x optional leaf.
+- Fourth Sandbox run showed `ssh -V` prints to stderr, which the runner surfaced
+  as an error message. Changed the zsh probe to `ssh -V 2>&1`.
+- Fifth Sandbox run showed `openssh` cannot be removed after Git is installed
+  because MSYS Git depends on OpenSSH. Decision: test OpenSSH add/repair/remove
+  before installing the manual Git fixture, and model this as a future MSI
+  feature dependency.
+
+Result:
+
+- No-Windows-Terminal Sandbox matrix passed with OpenSSH add/repair/remove,
+  manual MSYS Git package preservation across repair, and restore cleanup.
+- With-Windows-Terminal Sandbox matrix also passed with the same Common Unix
+  Tools flow.
+
+## 2026-05-22 - Commit Current Optional Tools Work
+
+Goal:
+
+- Commit the completed Common Unix Tools feature-tree backend, documentation,
+  and Sandbox regression updates.
+
+Observation:
+
+- The working tree contains source and documentation edits only:
+  installer script, Sandbox runner, README files, PLAN, and EXPERIMENTS.
+- Generated `out`, Sandbox logs, and payload copies remain ignored or
+  untracked outside the commit set.
+
+Action:
+
+- Prepare a single commit for the 0.1.9 optional tools work and the immediately
+  related Sandbox regression hardening.
