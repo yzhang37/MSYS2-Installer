@@ -73,6 +73,9 @@ wrong control surface.
 Concrete shutdown procedure:
 
 - Locate the visible `WindowsSandboxRemoteSession` window.
+- If the Sandbox window or close confirmation dialog is minimized or hidden,
+  restore it first and bring it forward. Confirmation automation must not assume
+  a minimized dialog is clickable.
 - Send the normal host-window close request to that window, currently
   `CloseMainWindow()`. Do not send `Alt+F4`; it can be redirected into the
   guest session.

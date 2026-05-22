@@ -38,6 +38,7 @@ switch ($OsArchitecture) {
         $Msys2Environment = 'ucrt64'
         $GitPackageName = 'mingw-w64-ucrt-x86_64-git'
         $GitExePath = 'C:\Program Files\MSYS2\ucrt64\bin\git.exe'
+        $Msys2PrefixPath = 'C:\Program Files\MSYS2\ucrt64'
     }
     'Arm64' {
         $ExpectedOptLinkNames = @('aarch64', 'x86_64', 'i386')
@@ -45,11 +46,13 @@ switch ($OsArchitecture) {
         $Msys2Environment = 'clangarm64'
         $GitPackageName = 'mingw-w64-clang-aarch64-git'
         $GitExePath = 'C:\Program Files\MSYS2\clangarm64\bin\git.exe'
+        $Msys2PrefixPath = 'C:\Program Files\MSYS2\clangarm64'
     }
     default {
         throw "Unsupported sandbox OS architecture: $OsArchitecture"
     }
 }
+$CaBundlePath = Join-Path $Msys2PrefixPath 'etc\ssl\certs\ca-bundle.crt'
 
 function Write-RunnerLog {
     param([string]$Message)
@@ -118,6 +121,24 @@ function Invoke-Msys2Command {
 
     if ($exitCode -ne 0) {
         throw "MSYS2 command failed with exit code $exitCode. See $logPath."
+    }
+}
+
+function Invoke-ZshLauncherCommand {
+    param(
+        [string]$Command,
+        [string]$LogName
+    )
+
+    $launcher = "C:\opt\$Msys2OptLinkName\MSYS2\msys2_shell.cmd"
+    $logPath = Join-Path $HostLogsDir $LogName
+    Write-RunnerLog "Running zsh launcher command: $Command"
+    & $launcher -defterm -here -no-start "-$Msys2Environment" -shell zsh -lic $Command *> $logPath
+    $exitCode = $LASTEXITCODE
+    Write-RunnerLog "zsh launcher command exited with $exitCode"
+
+    if ($exitCode -ne 0) {
+        throw "zsh launcher command failed with exit code $exitCode. See $logPath."
     }
 }
 
@@ -338,6 +359,129 @@ function Assert-ExtraGitPackage {
         if ($LASTEXITCODE -ne 0) {
             throw "$Label Git version probe failed. See $versionLog."
         }
+
+        $httpsLog = Join-Path $HostLogsDir ("extra-git-https-{0}.log" -f (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-')))
+        & $GitExePath ls-remote https://github.com/msys2/msys2-installer.git HEAD *> $httpsLog
+        if ($LASTEXITCODE -ne 0) {
+            throw "$Label Git HTTPS probe failed. See $httpsLog."
+        }
+    }
+}
+
+function Assert-CaBundle {
+    param([string]$Label)
+
+    Write-RunnerLog "$Label checking CA bundle: $CaBundlePath"
+    if (-not (Test-Path -LiteralPath $CaBundlePath)) {
+        throw "$Label expected CA bundle to exist: $CaBundlePath"
+    }
+
+    $item = Get-Item -LiteralPath $CaBundlePath
+    if ($item.Length -le 0) {
+        throw "$Label CA bundle is empty: $CaBundlePath"
+    }
+}
+
+function Assert-CurlHttps {
+    param([string]$Label)
+
+    $logName = "curl-https-{0}.log" -f (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-'))
+    Invoke-ZshLauncherCommand -Command 'command -v curl; curl --version; curl --fail --silent --show-error --location --max-time 60 --head https://github.com/' -LogName $logName
+}
+
+function Assert-RuntimeMounts {
+    $logName = 'runtime-mounts.log'
+    $bash = 'C:\Program Files\MSYS2\usr\bin\bash.exe'
+    $logPath = Join-Path $HostLogsDir $logName
+    Write-RunnerLog 'Checking MSYS2 usertemp runtime mounts.'
+    $mountOutput = & $bash -lc 'mount' 2>&1
+    $exitCode = $LASTEXITCODE
+    foreach ($line in $mountOutput) {
+        Add-Content -LiteralPath $logPath -Value ([string]$line) -Encoding UTF8
+    }
+    if ($exitCode -ne 0) {
+        throw "mount command failed with exit code $exitCode. See $logPath."
+    }
+
+    $mountText = ($mountOutput | ForEach-Object { [string]$_ }) -join "`n"
+    foreach ($mountPoint in @('/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue')) {
+        $pattern = '\son\s+' + [regex]::Escape($mountPoint) + '\s+type\s+usertemp\b'
+        if ($mountText -notmatch $pattern) {
+            throw "Missing usertemp mount for $mountPoint. See $logPath."
+        }
+    }
+}
+
+function Assert-NoMsys2RootUserState {
+    $homeRoot = 'C:\Program Files\MSYS2\home'
+    if (-not (Test-Path -LiteralPath $homeRoot)) {
+        return
+    }
+
+    $children = @(Get-ChildItem -LiteralPath $homeRoot -Force -ErrorAction SilentlyContinue)
+    if ($children.Count -gt 0) {
+        $names = ($children | Select-Object -ExpandProperty Name) -join ', '
+        throw "MSYS2 machine root should not contain per-user home entries: $names"
+    }
+}
+
+function Assert-ShimDirectoryAcl {
+    $shimRoot = 'C:\ProgramData\WindowsZshInstaller\bin'
+    if (-not (Test-Path -LiteralPath $shimRoot)) {
+        throw "Shim directory is missing: $shimRoot"
+    }
+
+    $acl = Get-Acl -LiteralPath $shimRoot
+    $writeRights = [System.Security.AccessControl.FileSystemRights]::Write `
+        -bor [System.Security.AccessControl.FileSystemRights]::Modify `
+        -bor [System.Security.AccessControl.FileSystemRights]::FullControl `
+        -bor [System.Security.AccessControl.FileSystemRights]::CreateFiles `
+        -bor [System.Security.AccessControl.FileSystemRights]::AppendData `
+        -bor [System.Security.AccessControl.FileSystemRights]::WriteData `
+        -bor [System.Security.AccessControl.FileSystemRights]::WriteAttributes `
+        -bor [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes `
+        -bor [System.Security.AccessControl.FileSystemRights]::Delete `
+        -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions `
+        -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    $ordinaryUserPatterns = @(
+        'Everyone',
+        'S-1-1-0',
+        'BUILTIN\\Users',
+        'S-1-5-32-545',
+        'NT AUTHORITY\\Authenticated Users',
+        'S-1-5-11'
+    )
+    $ordinaryUserSids = @(
+        'S-1-1-0',
+        'S-1-5-11',
+        'S-1-5-32-545'
+    )
+
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+
+        $identity = [string]$rule.IdentityReference
+        $sid = $null
+        try {
+            $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+        }
+        $isOrdinaryUser = $ordinaryUserSids -contains $sid
+        foreach ($pattern in $ordinaryUserPatterns) {
+            if ($identity -match $pattern) {
+                $isOrdinaryUser = $true
+                break
+            }
+        }
+        if (-not $isOrdinaryUser) {
+            continue
+        }
+
+        if (($rule.FileSystemRights -band $writeRights) -ne 0) {
+            throw "Shim directory grants write-like rights to $identity`: $($rule.FileSystemRights)"
+        }
     }
 }
 
@@ -452,7 +596,12 @@ function Assert-Installed {
         if ($shimProbe -notmatch 'SHIM_OK') {
             throw "zsh command shim probe did not run zsh. See $shimProbeLog."
         }
+
+        Assert-ShimDirectoryAcl
     }
+
+    Assert-RuntimeMounts
+    Assert-NoMsys2RootUserState
 
     Write-RunnerLog 'Installed state assertions passed.'
 }
@@ -517,28 +666,35 @@ try {
     Invoke-InstallerAction 'status'
     Invoke-InstallerAction 'install'
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    Assert-CurlHttps -Label 'after-install'
     Install-ExtraGitPackage
     Assert-ExtraGitPackage -Expected $true -Label 'after-pacman-install'
+    Assert-CaBundle -Label 'after-pacman-install'
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommandShim', '-AddWindowsTerminalProfile')
     Assert-Installed -ExpectCommandShim $true -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-add'
+    Assert-CaBundle -Label 'after-modify-add'
 
     Invoke-InstallerAction 'repair'
     Assert-Installed -ExpectCommandShim $true -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-repair'
+    Assert-CaBundle -Label 'after-repair'
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveCommandShim')
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $true
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove'
+    Assert-CaBundle -Label 'after-modify-remove'
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveWindowsTerminalProfile')
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove-wt'
+    Assert-CaBundle -Label 'after-modify-remove-wt'
 
     Invoke-InstallerAction 'repair'
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
     Assert-ExtraGitPackage -Expected $true -Label 'after-repair-disabled'
+    Assert-CaBundle -Label 'after-repair-disabled'
 
     Invoke-InstallerAction 'restore'
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false

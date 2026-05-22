@@ -43,9 +43,77 @@ function Get-SandboxProcesses {
 
 function Get-SandboxRemoteSession {
     @(Get-Process -Name 'WindowsSandboxRemoteSession' -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne 0 } |
         Sort-Object StartTime |
         Select-Object -First 1)
+}
+
+function Add-SandboxWindowInteropType {
+    if ('WindowsZshInstallerSandboxUser32' -as [type]) {
+        return
+    }
+
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class WindowsZshInstallerSandboxUser32
+{
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+}
+
+function Restore-NativeWindow {
+    param([IntPtr]$Handle)
+
+    if ($Handle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    Add-SandboxWindowInteropType
+    [void][WindowsZshInstallerSandboxUser32]::ShowWindowAsync($Handle, 9)
+    Start-Sleep -Milliseconds 150
+    [void][WindowsZshInstallerSandboxUser32]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 150
+    return $true
+}
+
+function Get-SandboxTopLevelWindows {
+    param([int]$ExpectedProcessId)
+
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    $windowCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Window
+    )
+
+    @([System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        $windowCondition
+    ) | Where-Object { $_.Current.ProcessId -eq $ExpectedProcessId })
+}
+
+function Restore-SandboxWindowsForProcess {
+    param([int]$ExpectedProcessId)
+
+    $restored = 0
+    foreach ($window in @(Get-SandboxTopLevelWindows -ExpectedProcessId $ExpectedProcessId)) {
+        $handle = [IntPtr]$window.Current.NativeWindowHandle
+        if (Restore-NativeWindow -Handle $handle) {
+            $restored++
+        }
+    }
+
+    if ($restored -gt 0) {
+        Write-Monitor "Restored $restored Windows Sandbox window(s) for process id $ExpectedProcessId."
+    }
+    return $restored
 }
 
 function Confirm-SandboxCloseDialog {
@@ -58,25 +126,14 @@ function Confirm-SandboxCloseDialog {
     Add-Type -AssemblyName UIAutomationTypes
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $windowCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Window
-    )
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
         [System.Windows.Automation.ControlType]::Button
     )
 
     while ((Get-Date) -lt $deadline) {
-        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
-            [System.Windows.Automation.TreeScope]::Children,
-            $windowCondition
-        )
-
-        foreach ($window in $windows) {
-            if ($window.Current.ProcessId -ne $ExpectedProcessId) {
-                continue
-            }
+        foreach ($window in @(Get-SandboxTopLevelWindows -ExpectedProcessId $ExpectedProcessId)) {
+            [void](Restore-NativeWindow -Handle ([IntPtr]$window.Current.NativeWindowHandle))
 
             $buttonElements = @($window.FindAll(
                 [System.Windows.Automation.TreeScope]::Descendants,
@@ -140,6 +197,13 @@ function Close-SandboxWindowSafely {
     }
 
     Write-Monitor "Requesting normal close for Windows Sandbox process id $($session.Id)."
+    [void](Restore-SandboxWindowsForProcess -ExpectedProcessId $session.Id)
+    $session.Refresh()
+    if ($session.MainWindowHandle -eq 0) {
+        Write-Monitor "WindowsSandboxRemoteSession process id $($session.Id) has no restorable main window handle."
+        return $false
+    }
+    [void](Restore-NativeWindow -Handle ([IntPtr]$session.MainWindowHandle))
     [void]$session.CloseMainWindow()
     [void](Confirm-SandboxCloseDialog -ExpectedProcessId $session.Id)
 
@@ -277,7 +341,9 @@ if (Get-SandboxProcesses) {
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 
 if (-not $KeepLogs) {
-    Get-ChildItem -LiteralPath $LogsDir -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force
+    Get-ChildItem -LiteralPath $LogsDir -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch '^host-run-.*\.(out|err)\.log$' } |
+        Remove-Item -Force
 }
 
 Sync-Payload

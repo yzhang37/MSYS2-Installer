@@ -654,3 +654,100 @@ Result:
 
 - The leaf harness no longer has a `Stop-Process`, `taskkill`, or `Alt+F4`
   Sandbox shutdown path.
+
+## 2026-05-22 - PLAN.md Open Item Review
+
+Request:
+
+- Read `PLAN.md` and print the remaining unfinished work.
+
+Action:
+
+- Read the full plan and separated items into unfinished work, verification
+  gaps, future-version ideas, and stale-looking plan entries that appear to be
+  completed later in the same file.
+- This turn did not run Sandbox or modify product code. No failed code-path
+  experiment occurred.
+
+Result:
+
+- The printed summary treats `PLAN.md` as the source of truth while calling out
+  entries that likely need cleanup because implementation/result sections now
+  say they are done.
+
+## 2026-05-22 - Sandbox Minimized Close Dialog
+
+Observation:
+
+- During the no-WT Sandbox regression, the runner failed in a newly added
+  runtime-mount assertion after install succeeded.
+- The host harness sent a normal close request and reported that it confirmed
+  the Windows Sandbox close dialog.
+- Sandbox did not exit within the wait window. The remaining processes were
+  `WindowsSandboxRemoteSession`, `WindowsSandboxServer`, `vmmemWindowsSandbox`,
+  and `vmwp`.
+- A likely cause is that the Sandbox window or confirmation dialog can be
+  minimized/hidden. In that state, confirmation automation may not interact with
+  the intended visible dialog unless the window is restored first.
+
+Action:
+
+- Updated the Sandbox shutdown policy and harness to restore Sandbox
+  top-level windows before sending `CloseMainWindow()`.
+- Updated confirmation handling to restore the Sandbox-owned close dialog before
+  invoking the confirmation button.
+- Kept the no-kill rule. Residual Sandbox backend processes are not terminated
+  with `Stop-Process`, `taskkill`, or VM backend process manipulation.
+
+Result:
+
+- The next Sandbox close attempt should first restore minimized/hidden Sandbox
+  UI, then confirm the close dialog.
+
+## 2026-05-22 - Sandbox Regression Assertion Expansion
+
+Goal:
+
+- Complete part of the `PLAN.md` test matrix by adding Sandbox assertions for
+  CA bundles, HTTPS behavior, pacman Git, runtime mounts, shim ACLs, and
+  machine-root user-state leakage.
+
+Implemented:
+
+- Added checks for UCRT/CLANGARM64 `ca-bundle.crt` existence and non-empty
+  length after pacman Git is installed, after modify, and after repair.
+- Added a UCRT/CLANGARM64 `curl` HTTPS probe after install.
+- Added a pacman Git HTTPS probe with `git ls-remote` whenever the extra Git
+  fixture is expected to be present.
+- Added a runtime mount assertion for `/tmp`, `/var/tmp`, `/dev/shm`, and
+  `/dev/mqueue`.
+- Added a check that `C:\Program Files\MSYS2\home` does not contain per-user
+  home directories.
+- Added an ACL check for `C:\ProgramData\WindowsZshInstaller\bin` when the
+  optional `zsh.cmd` shim is enabled.
+
+Trial notes:
+
+- First host launch attempt did not start Sandbox because a manual
+  `Start-Process -ArgumentList` call failed to quote the script path containing
+  `MSYS2 Installer`.
+- Second host launch attempt also did not start Sandbox because log cleanup
+  tried to delete the currently redirected `host-run-*.err.log` file.
+- Fixed host log cleanup so it preserves `host-run-*.out.log` and
+  `host-run-*.err.log`.
+- Third launch reached Sandbox and installed successfully, but the new runtime
+  mount assertion used a malformed bash one-liner. It failed with a shell
+  syntax error before the rest of the matrix could run.
+- Fixed the runtime mount assertion to capture `mount` output and validate it
+  from PowerShell instead of embedding a fragile shell loop.
+
+Sandbox shutdown state:
+
+- The host harness sent the normal `CloseMainWindow()` request and reported
+  confirmation of the Sandbox close dialog.
+- The Sandbox did not exit after the wait period.
+- A later UI Automation probe found no top-level window for the remaining
+  `WindowsSandboxRemoteSession`, and the process reported `MainWindowHandle=0`.
+- No `Stop-Process`, `taskkill`, `vmwp`, or `vmmemWindowsSandbox` kill path was
+  used. Further Sandbox runs are blocked until Windows naturally clears that
+  instance or the user closes it from the UI/session.
