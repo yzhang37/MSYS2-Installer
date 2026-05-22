@@ -42,7 +42,8 @@ These are for early manual testing and for users before an MSI exists.
 
 ## Stage 3: MSI
 
-Future MSI mapping:
+The MSI layer is generated with WiX v3 and maps to the same PowerShell
+backend:
 
 ```text
 Install   -> WindowsZshInstaller.ps1 install -Quiet
@@ -51,6 +52,30 @@ Repair    -> WindowsZshInstaller.ps1 repair -Quiet
 Modify    -> WindowsZshInstaller.ps1 modify -Quiet
 Reset     -> WindowsZshInstaller.ps1 restore -Quiet
 ```
+
+Build it with:
+
+```powershell
+.\packaging\Build-Msi.ps1
+```
+
+The script writes:
+
+```text
+out\WindowsZshInstaller-<version>.msi
+```
+
+If WiX v3.11 is not installed, the build script downloads the official WiX
+3.11.2 binaries into ignored `outside\tools\wix-3.11.2`. Pass
+`-SkipToolDownload` to require an already-installed WiX toolset.
+
+By default the build suppresses WiX ICE validation with `light.exe -sval`,
+because some development environments cannot run the Windows Installer ICE
+actions reliably. Use `-RunIceValidation` when the local Windows Installer
+validation environment is known-good.
+
+The first MSI UI uses `WixUI_FeatureTree`. It is intentionally plain, because
+all real behavior still lives in `WindowsZshInstaller.ps1`.
 
 If the user selects "Add zsh command to cmd.exe and PowerShell PATH" during
 install, append `-AddCommandShim` to the install command. If the user changes
@@ -126,6 +151,17 @@ refresh machine-level zsh defaults, verify the `C:\opt` compatibility layout,
 and repair an existing optional shim if it is already configured. It should not
 change optional feature selections. `restore` remains available as an explicit
 reset-to-initial-state operation, not as normal MSI Repair.
+
+Major upgrades must also be non-destructive. The old product's uninstall phase
+must not run `clean`; the new product should use the repair path to refresh
+machine-level entries while preserving the MSYS2 root and user-installed
+packages.
+
+The MSI exposes reset for command-line testing with:
+
+```powershell
+msiexec /i out\WindowsZshInstaller-<version>.msi WZI_RESTORE=1
+```
 
 The MSI should present the `C:\opt` compatibility layout as a required
 precondition. The layout is created or verified during install/repair, but it is

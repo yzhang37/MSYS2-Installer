@@ -159,9 +159,10 @@ The PowerShell installer writes:
 - machine-readable progress events to
   `C:\ProgramData\WindowsZshInstaller\logs\*.jsonl`
 
-The JSONL progress stream is intended for a future MSI, bootstrapper, or custom
-installer UI. If ProgramData is not writable before elevation, the script falls
-back to the current user's temp directory until an explicit log path is supplied.
+The JSONL progress stream can be consumed by a future richer bootstrapper or
+custom installer UI. If ProgramData is not writable before elevation, the script
+falls back to the current user's temp directory until an explicit log path is
+supplied.
 
 ## Direct PowerShell usage
 
@@ -238,7 +239,19 @@ optional leaves yet.
 Windows Terminal profile fragment is already configured, `repair` refreshes it;
 if an optional feature is not configured, `repair` leaves it disabled.
 
-MSI mapping later:
+The first MSI is generated with:
+
+```powershell
+.\packaging\Build-Msi.ps1
+```
+
+It writes:
+
+```text
+out\WindowsZshInstaller-<version>.msi
+```
+
+MSI mapping:
 
 ```text
 Install   -> WindowsZshInstaller.ps1 install
@@ -248,7 +261,7 @@ Modify    -> WindowsZshInstaller.ps1 modify
 Reset     -> WindowsZshInstaller.ps1 restore
 ```
 
-An MSI can expose `-AddCommandShim` / `-RemoveCommandShim` through a Modify page.
-Windows Terminal profile support should also be exposed as an optional MSI
-feature. It should be implemented with a ProgramData fragment, not by requiring
-Windows Terminal or rewriting every user's settings file.
+The MSI uses a WiX feature tree for the optional command shim, optional Windows
+Terminal profile fragment, and optional Common Unix Tools leaves. Command-line
+reset testing is exposed through `WZI_RESTORE=1`; normal MSI Repair remains
+non-destructive.

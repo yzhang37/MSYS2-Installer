@@ -332,7 +332,7 @@ Implementation result, 0.1.9:
 
 ## MSI 0.2
 
-The MSI should call the same PowerShell logic instead of duplicating behavior.
+The MSI calls the same PowerShell logic instead of duplicating behavior.
 
 Expected mapping:
 
@@ -370,6 +370,38 @@ MSI requirements:
 - leave `C:\opt` in place on uninstall
 - keep Windows Terminal integration optional and non-fatal. MSI must succeed on
   machines where Windows Terminal is not installed.
+
+Current MSI builder:
+
+```powershell
+.\packaging\Build-Msi.ps1
+```
+
+Output:
+
+```text
+out\WindowsZshInstaller-<version>.msi
+```
+
+Implementation notes:
+
+- WiX v3 `WixUI_FeatureTree` is the first MSI UI.
+- The builder suppresses ICE validation by default because the local build
+  environment may not be able to run Windows Installer ICE actions; pass
+  `-RunIceValidation` for a stricter release validation machine.
+- Core installer files are installed under
+  `C:\Program Files\Windows Zsh Installer`.
+- Optional MSI feature markers are stored under
+  `HKLM\Software\WindowsZshInstaller\MSI`; the actual runtime state remains
+  owned by `WindowsZshInstaller.ps1`.
+- Normal MSI uninstall maps to `clean`.
+- Normal MSI repair maps to non-destructive `repair`.
+- MajorUpgrade removes the old MSI registration without running `clean`; the
+  new MSI uses the `repair` path so upgrading the package does not delete the
+  MSYS2 root or pacman-installed packages.
+- MSI feature selection changes map to `modify`.
+- Command-line reset testing is exposed through `WZI_RESTORE=1`; a richer reset
+  button belongs to a later custom UI/bootstrapper.
 
 ## Windows Integrations
 

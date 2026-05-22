@@ -1106,3 +1106,48 @@ Action:
 
 - Prepare a single commit for the 0.1.9 optional tools work and the immediately
   related Sandbox regression hardening.
+
+## 2026-05-22 - MSI Builder Implementation
+
+Goal:
+
+- Generate a first MSI package that drives the existing PowerShell installer
+  backend instead of duplicating install logic.
+
+Toolchain probe:
+
+- No local `wix.exe`, `candle.exe`, `light.exe`, or WiX install was found.
+- `dotnet.exe` exists, but no .NET SDK is installed, so a WiX SDK-style build
+  is not available.
+- Windows Installer COM can open MSI databases, which is enough for static MSI
+  table inspection after build.
+
+Trial notes:
+
+- First build attempt tried to download official WiX 3.11.2 binaries and failed
+  under the default restricted network context.
+- Retrying with approved network access downloaded WiX into ignored
+  `outside\tools\wix-3.11.2`.
+- First `light.exe` link failed with duplicate `Property:ALLUSERS`. The WXS
+  explicitly declared `ALLUSERS`, but `InstallScope="perMachine"` already emits
+  it. Removed the explicit property.
+- Second `light.exe` link failed during ICE validation because the local
+  Windows Installer ICE actions could not access Windows Installer service.
+  Added default `light.exe -sval` and a `-RunIceValidation` switch for stricter
+  release machines.
+- While reviewing the MSI sequence, noticed that MajorUpgrade uninstalls the old
+  product with `REMOVE=ALL`. Running `clean` there would delete the MSYS2 root
+  during an upgrade. Changed the clean condition to exclude
+  `UPGRADINGPRODUCTCODE`, and mapped detected upgrades to the repair path.
+- A static Windows Installer COM inspection briefly left the MSI file locked by
+  a no-window `msiexec` COM server process. Waiting for the COM server to exit
+  released the handle; later static checks explicitly release COM objects.
+
+Result:
+
+- `packaging\Build-Msi.ps1` generated
+  `out\WindowsZshInstaller-0.1.9.msi`.
+- Static MSI inspection confirmed product name/version, optional features, and
+  scheduled `WZI_*` custom actions for install, repair, modify, restore, and
+  clean.
+- The MSI is currently unsigned.
