@@ -1151,3 +1151,38 @@ Result:
   scheduled `WZI_*` custom actions for install, repair, modify, restore, and
   clean.
 - The MSI is currently unsigned.
+
+## 2026-05-22 - Windows Terminal Visual Profile Test
+
+Goal:
+
+- Close the remaining Windows Terminal Sandbox debt: prove that the optional
+  profile fragment is visible in the WT dropdown, launches interactively, and
+  disappears from WT after the installer removes the fragment.
+
+Trial notes:
+
+- First UI assertion only launched `wt.exe -p Zsh Prompt` through
+  `Start-Process -ArgumentList @('-p', 'Zsh Prompt')`. In Windows PowerShell
+  that can lose the quoting around the profile name. Sandbox opened WT, but UIA
+  saw only the `Default` profile twice, so the test failed.
+- Retried with a warm-up launch, but the failure stayed the same. This ruled
+  out the first-run Windows Terminal info bar as the main problem.
+- Changed the runner to test two separate behaviors:
+  open WT normally, use the WT new-tab dropdown shortcut, and scan UIA names
+  for `Zsh Prompt`; then launch the profile with an explicitly quoted
+  argument string: `-p "Zsh Prompt"`.
+- Also changed the removal check to open the WT dropdown after
+  `modify -RemoveWindowsTerminalProfile`, instead of only scanning the default
+  window surface.
+
+Result:
+
+- With-Windows-Terminal Sandbox passed.
+- The dropdown log contained `Zsh Prompt` after
+  `modify -AddWindowsTerminalProfile`.
+- Launching `wt.exe -p "Zsh Prompt"` exposed `Zsh Prompt` in the WT UI.
+- After `modify -RemoveWindowsTerminalProfile`, the dropdown log no longer
+  contained `Zsh Prompt`.
+- Sandbox cleanup used the normal window close path and confirmed the Windows
+  Sandbox close dialog; no Sandbox process kill was used.

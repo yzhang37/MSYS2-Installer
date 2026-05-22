@@ -182,6 +182,257 @@ function Get-WindowsTerminalExecutableForTest {
     return $null
 }
 
+function Add-TestUser32Type {
+    if ('WindowsZshInstallerTestUser32' -as [type]) {
+        return
+    }
+
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class WindowsZshInstallerTestUser32
+{
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+}
+
+function Restore-TestWindow {
+    param([IntPtr]$Handle)
+
+    if ($Handle -eq [IntPtr]::Zero) {
+        return
+    }
+
+    Add-TestUser32Type
+    [void][WindowsZshInstallerTestUser32]::ShowWindowAsync($Handle, 9)
+    Start-Sleep -Milliseconds 200
+    [void][WindowsZshInstallerTestUser32]::SetForegroundWindow($Handle)
+    Start-Sleep -Milliseconds 300
+}
+
+function Get-TopLevelWindowNamesForProcess {
+    param([int]$ProcessId)
+
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    $windowCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Window
+    )
+    $children = @([System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Children,
+        $windowCondition
+    ))
+
+    $names = New-Object System.Collections.Generic.List[string]
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+
+    foreach ($window in @($children | Where-Object { $_.Current.ProcessId -eq $ProcessId })) {
+        Restore-TestWindow -Handle ([IntPtr]$window.Current.NativeWindowHandle)
+        if ($window.Current.Name) {
+            $names.Add($window.Current.Name)
+        }
+
+        $queue = New-Object System.Collections.Generic.Queue[System.Windows.Automation.AutomationElement]
+        $queue.Enqueue($window)
+        while ($queue.Count -gt 0 -and $names.Count -lt 300) {
+            $current = $queue.Dequeue()
+            if ($current.Current.Name) {
+                $names.Add($current.Current.Name)
+            }
+
+            $child = $walker.GetFirstChild($current)
+            while ($child) {
+                $queue.Enqueue($child)
+                $child = $walker.GetNextSibling($child)
+            }
+        }
+    }
+
+    return @($names)
+}
+
+function Get-SafeLogLabel {
+    param([string]$Label)
+
+    $safeLabel = (($Label -replace '[^A-Za-z0-9]+', '-').Trim('-'))
+    if (-not $safeLabel) {
+        return 'profile'
+    }
+    return $safeLabel
+}
+
+function Get-WindowsTerminalUiNamesForProcess {
+    param(
+        [int]$ProcessId,
+        [string]$Label,
+        [int]$Attempt,
+        [switch]$OpenDropdown
+    )
+
+    $process = Get-Process -Id $ProcessId -ErrorAction Stop
+    $process.Refresh()
+    if ($process.MainWindowHandle -eq 0) {
+        return @()
+    }
+
+    Restore-TestWindow -Handle ([IntPtr]$process.MainWindowHandle)
+    if ($OpenDropdown) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.SendKeys]::SendWait('^+ ')
+        Start-Sleep -Milliseconds 900
+    }
+
+    $names = @(Get-TopLevelWindowNamesForProcess -ProcessId $ProcessId)
+    $safeLabel = Get-SafeLogLabel $Label
+    $kind = if ($OpenDropdown) { 'dropdown' } else { 'names' }
+    $namesPath = Join-Path $HostLogsDir ("wt-ui-{0}-{1}-attempt-{2}.log" -f $kind, $safeLabel, $Attempt)
+    [System.IO.File]::WriteAllLines($namesPath, $names, [System.Text.UTF8Encoding]::new($false))
+
+    if ($OpenDropdown) {
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Start-Sleep -Milliseconds 200
+    }
+
+    return @($names)
+}
+
+function Close-WindowsTerminalForTest {
+    foreach ($process in @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.MainWindowHandle -ne 0) {
+                Restore-TestWindow -Handle ([IntPtr]$process.MainWindowHandle)
+                [void]$process.CloseMainWindow()
+            }
+        } catch {
+            Write-RunnerLog "Could not close Windows Terminal process $($process.Id): $($_.Exception.Message)"
+        }
+    }
+
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)) {
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Assert-WindowsTerminalProfileLaunch {
+    param([string]$Label)
+
+    $terminalExe = Get-WindowsTerminalExecutableForTest
+    if (-not $terminalExe) {
+        throw "$Label expected Windows Terminal to be installed."
+    }
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        Close-WindowsTerminalForTest
+        Write-RunnerLog "$Label opening Windows Terminal dropdown, attempt $attempt`: $terminalExe"
+        Start-Process -FilePath $terminalExe | Out-Null
+
+        $deadline = (Get-Date).AddSeconds(35)
+        $listed = $false
+        while ((Get-Date) -lt $deadline) {
+            $processes = @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)
+            foreach ($process in $processes) {
+                $process.Refresh()
+                if ($process.MainWindowHandle -eq 0) {
+                    continue
+                }
+
+                $names = @(Get-WindowsTerminalUiNamesForProcess -ProcessId $process.Id -Label $Label -Attempt $attempt -OpenDropdown)
+                $text = $names -join "`n"
+                if ($text -match 'Zsh Prompt') {
+                    Write-RunnerLog "$Label Windows Terminal dropdown exposes Zsh Prompt on attempt $attempt."
+                    $listed = $true
+                    break
+                }
+            }
+
+            if ($listed) { break }
+            Start-Sleep -Seconds 1
+        }
+
+        Close-WindowsTerminalForTest
+        if (-not $listed) {
+            continue
+        }
+
+        Write-RunnerLog "$Label launching Windows Terminal with Zsh Prompt profile, attempt $attempt`: $terminalExe"
+        Start-Process -FilePath $terminalExe -ArgumentList '-p "Zsh Prompt"' | Out-Null
+
+        $deadline = (Get-Date).AddSeconds(35)
+        while ((Get-Date) -lt $deadline) {
+            $processes = @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)
+            foreach ($process in $processes) {
+                $process.Refresh()
+                if ($process.MainWindowHandle -eq 0) {
+                    continue
+                }
+
+                $names = @(Get-WindowsTerminalUiNamesForProcess -ProcessId $process.Id -Label "$Label-launch" -Attempt $attempt)
+                $text = $names -join "`n"
+                if ($text -match 'Zsh Prompt|WDAGUtilityAccount|MINGW|MSYS|UCRT|zsh') {
+                    Write-RunnerLog "$Label Windows Terminal launched and exposed zsh/profile UI text on attempt $attempt."
+                    Close-WindowsTerminalForTest
+                    return
+                }
+            }
+
+            Start-Sleep -Seconds 1
+        }
+    }
+
+    Close-WindowsTerminalForTest
+    throw "$Label Windows Terminal did not list and launch the Zsh Prompt profile interactively."
+}
+
+function Assert-WindowsTerminalProfileRemovedFromUi {
+    param([string]$Label)
+
+    $terminalExe = Get-WindowsTerminalExecutableForTest
+    if (-not $terminalExe) {
+        throw "$Label expected Windows Terminal to be installed."
+    }
+
+    Close-WindowsTerminalForTest
+    Write-RunnerLog "$Label launching Windows Terminal after removing Zsh Prompt profile."
+    Start-Process -FilePath $terminalExe | Out-Null
+
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $processes = @(Get-Process -Name 'WindowsTerminal' -ErrorAction SilentlyContinue)
+        foreach ($process in $processes) {
+            $process.Refresh()
+            if ($process.MainWindowHandle -eq 0) {
+                continue
+            }
+
+            $names = @(Get-WindowsTerminalUiNamesForProcess -ProcessId $process.Id -Label $Label -Attempt 1 -OpenDropdown)
+            $text = $names -join "`n"
+            Close-WindowsTerminalForTest
+            if ($text -match 'Zsh Prompt') {
+                throw "$Label Windows Terminal still exposes Zsh Prompt after fragment removal."
+            }
+            Write-RunnerLog "$Label Windows Terminal UI no longer exposes Zsh Prompt after fragment removal."
+            return
+        }
+
+        Start-Sleep -Seconds 1
+    }
+
+    Close-WindowsTerminalForTest
+    throw "$Label Windows Terminal did not open for removal verification."
+}
+
 function Get-LatestWindowsTerminalBundleUrl {
     Write-RunnerLog 'Querying GitHub for latest Windows Terminal MSIX bundle.'
     $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/terminal/releases/latest' -UseBasicParsing
@@ -722,6 +973,9 @@ try {
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-AddCommandShim', '-AddWindowsTerminalProfile')
     Assert-Installed -ExpectCommandShim $true -ExpectWindowsTerminalProfile $true
+    if ($InstallWindowsTerminal) {
+        Assert-WindowsTerminalProfileLaunch -Label 'after-wt-profile-add'
+    }
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-add'
     Assert-CaBundle -Label 'after-modify-add'
 
@@ -737,6 +991,9 @@ try {
 
     Invoke-InstallerAction 'modify' -ExtraArguments @('-RemoveWindowsTerminalProfile')
     Assert-Installed -ExpectCommandShim $false -ExpectWindowsTerminalProfile $false
+    if ($InstallWindowsTerminal) {
+        Assert-WindowsTerminalProfileRemovedFromUi -Label 'after-wt-profile-remove'
+    }
     Assert-ExtraGitPackage -Expected $true -Label 'after-modify-remove-wt'
     Assert-CaBundle -Label 'after-modify-remove-wt'
 

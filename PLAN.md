@@ -135,6 +135,9 @@ Rules:
 - Verify in Windows Sandbox that the with-Windows-Terminal path can prepare a
   missing Windows Terminal install for test, then exercise the optional
   installer-owned profile fragment.
+- Verify in Windows Sandbox that Windows Terminal visually lists `Zsh Prompt`
+  in the new-tab dropdown, can open it interactively, and stops listing it
+  after the installer removes the fragment.
 - Harden `C:\ProgramData\WindowsZshInstaller` and its `bin` shim directory so
   normal users cannot replace machine-level command shims.
 - Commit initial 0.1.3 version to Git.
@@ -310,8 +313,10 @@ Implementation result, 2026-05-22:
   and is not treated as a supported 0.1.x runtime path.
 - The optional shim directory ACL is hardened and verified so ordinary users
   have read/execute only.
-- Remaining WT test debt: visually launch Windows Terminal and verify the
-  `Zsh Prompt` profile appears in the dropdown and opens interactively.
+- The remaining WT visual test debt is paid: Sandbox opens Windows Terminal,
+  verifies `Zsh Prompt` appears in the dropdown, launches it with the profile
+  selector, removes the fragment, and verifies the dropdown no longer exposes
+  `Zsh Prompt`.
 
 Implementation result, 0.1.9:
 
