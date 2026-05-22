@@ -787,3 +787,32 @@ Result:
 - A follow-up process check showed no `WindowsSandboxRemoteSession`,
   `WindowsSandboxServer`, `vmmemWindowsSandbox`, or `vmwp` processes remaining;
   only the unrelated `vmmemCmZygote` process was present.
+
+## 2026-05-22 - Open Work And WT Test Status Review
+
+Request:
+
+- Summarize what remains unfinished and whether the Windows Terminal and
+  no-Windows-Terminal Sandbox paths are blocked.
+
+Observation:
+
+- `PLAN.md` lists most 0.1.x product behavior as implemented, including the
+  optional Windows Terminal fragment, optional `zsh.cmd`, non-destructive
+  `repair`, destructive `restore`, runtime `usertemp` mounts, and ProgramData
+  logging.
+- The latest stored no-WT Sandbox result is still failed, but the failure is the
+  already-fixed runtime-mount shell-loop quoting bug. The expanded no-WT matrix
+  has not been rerun to completion after that fix and after the hardened close
+  confirmation handling.
+- The with-WT path is implemented in the harness, but not proven green. The
+  local `outside\` cache currently contains the Git for Windows installer, not
+  Windows Terminal AppX/MSIX packages, so with-WT testing will need either local
+  WT packages or a network/winget/GitHub fallback inside Sandbox.
+
+Result:
+
+- No new Sandbox run was started in this status-review turn.
+- The remaining risk is verification debt, especially a clean no-WT full matrix
+  run and a with-WT run that proves the fragment is actually loaded by Windows
+  Terminal.
