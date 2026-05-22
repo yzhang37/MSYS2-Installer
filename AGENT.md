@@ -73,8 +73,9 @@ wrong control surface.
 Concrete shutdown procedure:
 
 - Locate the visible `WindowsSandboxRemoteSession` window.
-- Send the normal close-window command, for example `CloseMainWindow()` or the
-  same action a user would perform with the window close button.
+- Send the normal host-window close request to that window, currently
+  `CloseMainWindow()`. Do not send `Alt+F4`; it can be redirected into the
+  guest session.
 - Confirm only the Windows Sandbox warning dialog. Scope UI Automation to that
   dialog and verify its title/content before invoking the localized
   confirmation button.

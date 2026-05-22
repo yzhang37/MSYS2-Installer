@@ -623,3 +623,34 @@ Action:
 Result:
 
 - The cleanup is represented by the `.gitignore` and experiment-log changes.
+
+## 2026-05-21 - Sandbox Close Method Correction
+
+Request:
+
+- Reconsider the attempted `Alt+F4` close implementation before running more
+  Sandbox tests.
+
+Observation:
+
+- A host-side Sandbox run was started, then interrupted before it reached the
+  close path.
+- Process check afterward showed no `WindowsSandboxRemoteSession`,
+  `WindowsSandboxServer`, `vmmemWindowsSandbox`, or `vmwp` residue. Only the
+  unrelated `vmmemCmZygote` process was present.
+- The `Alt+F4` plan is risky because keystrokes can be redirected into the
+  Sandbox guest session instead of closing the host window.
+
+Action:
+
+- Rejected `SendKeys('%{F4}')` before using it as the close path.
+- Switched the host harness back to `CloseMainWindow()` on the visible
+  `WindowsSandboxRemoteSession` process.
+- Kept the non-kill policy: after the close request, the harness only confirms
+  a close dialog owned by the same Sandbox remote-session process and then
+  waits for Sandbox processes to exit naturally.
+
+Result:
+
+- The leaf harness no longer has a `Stop-Process`, `taskkill`, or `Alt+F4`
+  Sandbox shutdown path.

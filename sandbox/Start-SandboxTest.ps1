@@ -5,6 +5,7 @@ param(
     [int]$MaxSeconds = 900,
     [switch]$KeepLogs,
     [switch]$CloseOnFailure,
+    [switch]$CloseOnResult,
     [switch]$WithWindowsTerminal
 )
 
@@ -40,8 +41,132 @@ function Get-SandboxProcesses {
         Where-Object { $SandboxProcessNames -contains $_.ProcessName }
 }
 
-function Stop-SandboxProcesses {
-    Get-SandboxProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
+function Get-SandboxRemoteSession {
+    @(Get-Process -Name 'WindowsSandboxRemoteSession' -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 } |
+        Sort-Object StartTime |
+        Select-Object -First 1)
+}
+
+function Confirm-SandboxCloseDialog {
+    param(
+        [int]$ExpectedProcessId,
+        [int]$TimeoutSeconds = 20
+    )
+
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $windowCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Window
+    )
+    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button
+    )
+
+    while ((Get-Date) -lt $deadline) {
+        $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+            [System.Windows.Automation.TreeScope]::Children,
+            $windowCondition
+        )
+
+        foreach ($window in $windows) {
+            if ($window.Current.ProcessId -ne $ExpectedProcessId) {
+                continue
+            }
+
+            $buttonElements = @($window.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants,
+                $buttonCondition
+            ))
+            if ($buttonElements.Count -lt 2) {
+                continue
+            }
+
+            $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+            $names = New-Object System.Collections.Generic.List[string]
+            $toVisit = New-Object System.Collections.Generic.Queue[System.Windows.Automation.AutomationElement]
+            $toVisit.Enqueue($window)
+            while ($toVisit.Count -gt 0 -and $names.Count -lt 200) {
+                $current = $toVisit.Dequeue()
+                if ($current.Current.Name) {
+                    $names.Add($current.Current.Name)
+                }
+
+                $child = $walker.GetFirstChild($current)
+                while ($child) {
+                    $toVisit.Enqueue($child)
+                    $child = $walker.GetNextSibling($child)
+                }
+            }
+
+            $dialogText = ($names -join "`n")
+            if ($dialogText -notmatch 'Windows') {
+                continue
+            }
+
+            $button = @($buttonElements | Where-Object {
+                $_.Current.Name -notmatch 'Cancel|No'
+            } | Select-Object -First 1)
+            if ($button.Count -eq 0) {
+                $button = @($buttonElements | Select-Object -First 1)
+            }
+
+            $invokePattern = $button[0].GetCurrentPattern(
+                [System.Windows.Automation.InvokePattern]::Pattern
+            )
+            $invokePattern.Invoke()
+            Write-Monitor 'Confirmed Windows Sandbox close dialog.'
+            return $true
+        }
+
+        Start-Sleep -Milliseconds 250
+    }
+
+    Write-Monitor 'Windows Sandbox close dialog was not found before timeout.'
+    return $false
+}
+
+function Close-SandboxWindowSafely {
+    param([int]$TimeoutSeconds = 90)
+
+    $session = Get-SandboxRemoteSession
+    if (-not $session) {
+        Write-Monitor 'No visible WindowsSandboxRemoteSession window is available to close safely.'
+        return $false
+    }
+
+    Write-Monitor "Requesting normal close for Windows Sandbox process id $($session.Id)."
+    [void]$session.CloseMainWindow()
+    [void](Confirm-SandboxCloseDialog -ExpectedProcessId $session.Id)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $remaining = @(Get-SandboxProcesses)
+        if ($remaining.Count -eq 0) {
+            Write-Monitor 'Windows Sandbox exited cleanly after normal window close.'
+            return $true
+        }
+        Start-Sleep -Seconds 2
+    }
+
+    $remainingText = @(Get-SandboxProcesses | Select-Object Id, ProcessName | ForEach-Object {
+        '{0}:{1}' -f $_.ProcessName, $_.Id
+    }) -join ', '
+    Write-Monitor "Windows Sandbox did not fully exit after normal close. Remaining: $remainingText"
+    return $false
+}
+
+function Complete-HostTest {
+    param([int]$ExitCode)
+
+    if ($CloseOnResult -or ($CloseOnFailure -and $ExitCode -ne 0)) {
+        [void](Close-SandboxWindowSafely)
+    }
+    exit $ExitCode
 }
 
 function Assert-SafePath {
@@ -186,32 +311,28 @@ while ($true) {
         try {
             $parsed = $result | ConvertFrom-Json
             if ($parsed.status -eq 'ok') {
-                exit 0
+                Complete-HostTest -ExitCode 0
             }
-            if ($CloseOnFailure) { Stop-SandboxProcesses }
-            exit 10
+            Complete-HostTest -ExitCode 10
         } catch {
-            if ($CloseOnFailure) { Stop-SandboxProcesses }
-            exit 11
+            Complete-HostTest -ExitCode 11
         }
     }
 
     if ($started -and $procs.Count -eq 0) {
         Write-Monitor 'Sandbox exited before writing a result file.'
         Show-UsefulTail
-        exit 2
+        Complete-HostTest -ExitCode 2
     }
 
     if (-not $started -and $elapsed -ge $StartupTimeoutSeconds) {
         Write-Monitor "Sandbox did not start within $StartupTimeoutSeconds seconds."
-        if ($CloseOnFailure) { Stop-SandboxProcesses }
-        exit 3
+        Complete-HostTest -ExitCode 3
     }
 
     if ($started -and -not (Test-Path -LiteralPath $RunnerLog) -and $elapsed -ge $NoRunnerTimeoutSeconds) {
         Write-Monitor "Runner log did not appear within $NoRunnerTimeoutSeconds seconds. LogonCommand or mapped folder likely failed."
-        if ($CloseOnFailure) { Stop-SandboxProcesses }
-        exit 4
+        Complete-HostTest -ExitCode 4
     }
 
     $latestWrite = Get-LatestLogWriteTime
@@ -220,16 +341,14 @@ while ($true) {
         if ($idle -ge $IdleTimeoutSeconds) {
             Write-Monitor "No sandbox log changed for $IdleTimeoutSeconds seconds."
             Show-UsefulTail
-            if ($CloseOnFailure) { Stop-SandboxProcesses }
-            exit 5
+            Complete-HostTest -ExitCode 5
         }
     }
 
     if ($elapsed -ge $MaxSeconds) {
         Write-Monitor "Timed out after $MaxSeconds seconds."
         Show-UsefulTail
-        if ($CloseOnFailure) { Stop-SandboxProcesses }
-        exit 6
+        Complete-HostTest -ExitCode 6
     }
 
     $status = "elapsed=${elapsed}s sandboxProcesses=$($procs.Count)"
