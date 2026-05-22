@@ -54,6 +54,8 @@ must skip unrelated profiles and must tolerate missing Windows Terminal.
 MSI should expose Windows Terminal support as an optional component, similar to
 the optional command shim.
 
+## Windows Sandbox Policy
+
 Default Windows Sandbox images do not include Windows Terminal. Keep no-WT and
 with-WT Sandbox tests separate. Use
 `sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal` for the with-WT path; it
@@ -67,6 +69,26 @@ confirm the close dialog. Do not use `Stop-Process`, `taskkill`, `vmwp`,
 `vmmemWindowsSandbox`, or similar process-kill paths for normal Sandbox cleanup.
 Those processes are owned by the virtualization stack and killing them is the
 wrong control surface.
+
+Concrete shutdown procedure:
+
+- Locate the visible `WindowsSandboxRemoteSession` window.
+- Send the normal close-window command, for example `CloseMainWindow()` or the
+  same action a user would perform with the window close button.
+- Confirm only the Windows Sandbox warning dialog. Scope UI Automation to that
+  dialog and verify its title/content before invoking `确定`, `OK`, `Yes`, or
+  the equivalent confirmation button.
+- Wait for `WindowsSandboxRemoteSession`, `WindowsSandboxServer`,
+  `vmmemWindowsSandbox`, and related `vmwp` processes to exit naturally.
+- If the remote session window is gone but backend `vmmem`/`vmwp` processes
+  remain, stop automation, record the state, and notify the user. Do not kill
+  the virtualization backend.
+- Do not relaunch Sandbox merely to regain a close window unless the user
+  explicitly approves; that can create or attach to another Sandbox instance.
+
+Host-side polling must also watch Sandbox liveness. If the Sandbox window and
+backend processes are gone, stop waiting for result files immediately. Long
+blind waits against `sandbox-result.json` are not acceptable.
 
 ## Documentation Discipline
 

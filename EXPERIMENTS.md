@@ -77,8 +77,11 @@ Result:
 
 Attempt:
 
-- Stop `WindowsSandboxRemoteSession`, then inspect or kill remaining `vmwp` and
-  `vmmemWindowsSandbox` processes.
+- Stop or kill `WindowsSandboxRemoteSession`, then inspect or kill remaining
+  `vmwp` and `vmmemWindowsSandbox` processes.
+- Continue host-side polling for `sandbox-result.json` even after the Sandbox
+  UI/processes had already been closed.
+- Try to recover a lost close surface by relaunching Sandbox.
 
 Failure:
 
@@ -86,22 +89,40 @@ Failure:
 Access is denied
 ```
 
+One host poller also ran for about 18 minutes after the Sandbox was already
+gone. That wait was not an installer action; it was only checking for a result
+file every few seconds. Once Sandbox has stopped, no result file can be written
+back, so continuing to poll is just noise.
+
 Cause:
 
 - `vmwp` and `vmmemWindowsSandbox` are owned by the Host Compute Service /
   virtualization stack.
 - Killing those processes directly is the wrong control surface.
 - It can also leave confusing partial Sandbox state during repeated tests.
+- Relaunching Sandbox to regain a window can create or attach to a different
+  Sandbox instance, so it is not a cleanup method.
+- A generic UI Automation click on any visible `确定`, `OK`, or `Yes` button is
+  too broad. It must be scoped to the Windows Sandbox close confirmation dialog.
 
 Fix:
 
 - Close the `WindowsSandboxRemoteSession` window normally.
-- Confirm the Windows Sandbox close dialog by invoking the `Confirm` button
-  through UI Automation when needed.
+- Confirm the Windows Sandbox close dialog by invoking its confirmation button
+  through scoped UI Automation when needed.
+- Wait for `WindowsSandboxRemoteSession`, `WindowsSandboxServer`,
+  `vmmemWindowsSandbox`, and related `vmwp` processes to disappear naturally.
+- If the session window is already gone but backend `vmmem`/`vmwp` remains,
+  stop automation, record the residual state, and notify the user instead of
+  killing virtualization processes.
+- Host-side polling must check Sandbox liveness. If the Sandbox is gone, stop
+  waiting for `sandbox-result.json` immediately.
 
 Result:
 
-- Sandbox exits cleanly and all Sandbox-related processes disappear.
+- The durable rule is now recorded in `AGENT.md`: close the Sandbox window and
+  confirm the close dialog; never use process-kill paths for normal Sandbox
+  cleanup.
 
 ### Trial 3 - `LogonCommand` Was Too Fragile For Long Work
 
