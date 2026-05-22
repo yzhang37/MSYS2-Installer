@@ -102,8 +102,8 @@ Cause:
 - It can also leave confusing partial Sandbox state during repeated tests.
 - Relaunching Sandbox to regain a window can create or attach to a different
   Sandbox instance, so it is not a cleanup method.
-- A generic UI Automation click on any visible `确定`, `OK`, or `Yes` button is
-  too broad. It must be scoped to the Windows Sandbox close confirmation dialog.
+- A generic UI Automation click on any visible confirmation button is too
+  broad. It must be scoped to the Windows Sandbox close confirmation dialog.
 
 Fix:
 
@@ -584,3 +584,23 @@ Sandbox note:
   the Sandbox logs.
 - If local package, `winget`, and GitHub download all fail, the with-WT Sandbox
   test fails clearly instead of pretending WT discovery was verified.
+
+## 2026-05-21 - Per-Turn Experiment Logging Rule
+
+Request:
+
+- Add a hard rule to `AGENT.md`: every future assistant turn should silently
+  write the trial/error process into `EXPERIMENTS.md`.
+
+Action:
+
+- Added the rule under `Documentation Discipline`.
+- Removed non-ASCII confirmation-button text from the Sandbox notes so the
+  agent-facing docs stay ASCII-friendly.
+- This turn had no code-path experiment and no failed attempt. The durable
+  record is the decision to make `EXPERIMENTS.md` a per-turn work log.
+
+Result:
+
+- Future turns must update `EXPERIMENTS.md` before the final response, even
+  when the only record is "no failed attempt".

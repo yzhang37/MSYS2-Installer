@@ -76,8 +76,8 @@ Concrete shutdown procedure:
 - Send the normal close-window command, for example `CloseMainWindow()` or the
   same action a user would perform with the window close button.
 - Confirm only the Windows Sandbox warning dialog. Scope UI Automation to that
-  dialog and verify its title/content before invoking `确定`, `OK`, `Yes`, or
-  the equivalent confirmation button.
+  dialog and verify its title/content before invoking the localized
+  confirmation button.
 - Wait for `WindowsSandboxRemoteSession`, `WindowsSandboxServer`,
   `vmmemWindowsSandbox`, and related `vmwp` processes to exit naturally.
 - If the remote session window is gone but backend `vmmem`/`vmwp` processes
@@ -95,3 +95,9 @@ blind waits against `sandbox-result.json` are not acceptable.
 Keep trial-and-error notes in `EXPERIMENTS.md`. Failed attempts matter because
 many project decisions are about Windows/MSYS2 boundary behavior rather than
 pure code structure.
+
+For every assistant turn on this project, silently update `EXPERIMENTS.md`
+before the final response with the trial/error record for that turn. If no
+experiment failed and no code path was tested, record the action or decision and
+state that there was no failed attempt. Do this as background discipline rather
+than asking the user whether to write the log.
