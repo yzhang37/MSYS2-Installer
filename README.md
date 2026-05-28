@@ -48,6 +48,34 @@ The Zsh launcher uses MSYS2's `-use-full-path` mode. This lets zsh see normal
 Windows command-line tools that are already on the Windows PATH, such as Git for
 Windows, while still keeping the MSYS2 directories out of the machine PATH.
 
+## First-launch `rm` warning
+
+On a brand-new zsh profile, zsh may run its built-in `zsh-newuser-install`
+helper. If zsh was started by a stale Windows Terminal profile, a custom
+shortcut, or a direct `zsh.exe` command that did not initialize the MSYS2 Unix
+PATH, the helper can end with:
+
+```text
+zsh-newuser-install:1118: command not found: rm
+```
+
+That does not mean MSYS2 failed to install `rm.exe`. The `rm` command lives at:
+
+```text
+C:\Program Files\MSYS2\usr\bin\rm.exe
+```
+
+The failure means zsh started without `/usr/bin` in `PATH`, so the first-run
+helper could not find the external `rm` command during cleanup. Installer-owned
+entry points avoid this by launching through:
+
+```text
+C:\opt\x86_64\MSYS2\msys2_shell.cmd -defterm -here -no-start -use-full-path -ucrt64 -shell zsh
+```
+
+If this warning appears, refresh the installer-owned Start Menu shortcut or
+Windows Terminal profile instead of editing `Program Files` by hand.
+
 Windows Terminal support is optional. The core installer creates a normal Start
 Menu shortcut and does not require Windows Terminal to exist. When
 `-AddWindowsTerminalProfile` is used, the installer adds a profile through the
@@ -59,9 +87,8 @@ C:\ProgramData\Microsoft\Windows Terminal\Fragments\WindowsZshInstaller\zsh-prom
 
 That profile is harmless on machines without Windows Terminal. If Windows
 Terminal is installed later, it can discover the fragment then. Existing
-hand-written user profiles are not the primary configuration surface. The
-`user-repair` action only migrates a clearly recognized old `Zsh Prompt`
-profile that launches MSYS2 zsh without the current launcher flags.
+hand-written user profiles are user-owned configuration; the installer does not
+rewrite Windows Terminal `settings.json`.
 
 The script uses the official MSYS2 base self-extracting archive, not the GUI
 installer. The base archive contains the MSYS2 files only and does not create
@@ -173,7 +200,6 @@ supplied.
 .\WindowsZshInstaller.ps1 repair
 .\WindowsZshInstaller.ps1 modify
 .\WindowsZshInstaller.ps1 status
-.\WindowsZshInstaller.ps1 user-repair
 ```
 
 Current action semantics:
@@ -185,7 +211,6 @@ restore  -> clean, then install again; this is a destructive factory reset
 repair   -> refresh Windows entries and defaults without deleting MSYS2 packages
 modify   -> change explicit optional feature selections
 status   -> inspect current state
-user-repair -> migrate current-user Windows Terminal settings when needed
 ```
 
 To also create the optional `zsh` command for `cmd.exe` and PowerShell:
@@ -254,14 +279,55 @@ out\WindowsZshInstaller-<version>.msi
 MSI mapping:
 
 ```text
-Install   -> WindowsZshInstaller.ps1 install
-Uninstall -> WindowsZshInstaller.ps1 clean
-Repair    -> WindowsZshInstaller.ps1 repair
-Modify    -> WindowsZshInstaller.ps1 modify
-Reset     -> WindowsZshInstaller.ps1 restore
+Install   -> WindowsZshInstaller.ps1 phase ... -MsiManaged
+Uninstall -> WindowsZshInstaller.ps1 clean -MsiManaged
+Repair    -> WindowsZshInstaller.ps1 repair -MsiManaged
+Modify    -> WindowsZshInstaller.ps1 modify -MsiManaged
+Reset     -> WindowsZshInstaller.ps1 restore -MsiManaged
 ```
 
-The MSI uses a WiX feature tree for the optional command shim, optional Windows
-Terminal profile fragment, and optional Common Unix Tools leaves. Command-line
-reset testing is exposed through `WZI_RESTORE=1`; normal MSI Repair remains
-non-destructive.
+MSI and No-GUI entry points are treated as one product, not two parallel
+installers. `WindowsZshInstaller.ps1` is the shared maintenance backend for
+both surfaces. MSI custom actions pass `-MsiManaged`, while direct script
+actions verify that any existing Windows Installer registration matches the
+same product identity and MSYS2 root before they maintain the shared state.
+
+When a direct script install, repair, or modify completes, the script looks for
+a same-version `WindowsZshInstaller-<version>.msi` next to the script, in
+`out\`, or in a parent `out\` directory. If it finds one, it invokes Windows
+Installer in adopt/register-existing mode so Windows Settings / Apps &
+Features shows the product even for a script-first install. If no local MSI is
+available, the script logs a warning and leaves the actual zsh installation in
+place.
+
+When a direct script clean runs against an MSI-registered product, it removes
+the Windows Installer registration with `WZI_SKIP_CLEAN=1` after the script has
+performed the real cleanup. This prevents MSI uninstall from recursively
+calling the same clean action again.
+
+If the MSI is installed over a compatible earlier No-GUI MSYS2 root, it adopts
+the existing `C:\Program Files\MSYS2` tree instead of downloading and extracting
+a second copy. Adoption is intentionally non-destructive: it refreshes machine
+configuration and writes MSI-managed product state.
+
+The MSI first shows a friendly custom setup page with checkboxes for the zsh
+command shim, Windows Terminal profile, Git, and OpenSSH. Users who want the
+full MSI feature tree can choose advanced customization from that page. The
+friendly page writes its checkbox state into the MSI feature state before the
+feature tree opens, so the two views describe the same selected features.
+The summary page is intentionally compact: it reviews selected choices, while
+download, extraction, package update, and cleanup details appear as progress
+text and logs.
+Command-line reset testing is exposed through `WZI_RESTORE=1`; normal MSI
+Repair remains non-destructive.
+
+User-visible MSI strings, shell verb names, shortcut names/descriptions, and
+Windows Terminal profile names are centralized in:
+
+```text
+resources\en-US\strings.psd1
+```
+
+`Build-Msi.ps1` generates a WiX `.wxl` localization file from that table and
+installs the same resource file beside the script, so later repair/modify runs
+reuse the same names. The current package ships English resources only.

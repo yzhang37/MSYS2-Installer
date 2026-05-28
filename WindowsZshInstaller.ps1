@@ -1,18 +1,41 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('install', 'clean', 'restore', 'repair', 'modify', 'status', 'user-repair')]
+    [ValidateSet('install', 'clean', 'restore', 'repair', 'modify', 'status', 'phase')]
     [string]$Action,
+
+    [ValidateSet(
+        'prepare-opt',
+        'download-msys2',
+        'extract-msys2',
+        'configure-msys2-runtime',
+        'first-run-msys2',
+        'update-msys2-core',
+        'update-msys2-packages',
+        'install-zsh',
+        'clean-package-cache',
+        'configure-zsh',
+        'create-shortcut',
+        'write-state'
+    )]
+    [string]$PhaseName,
 
     [string]$LogPath,
     [string]$ProgressPath,
 
     [switch]$Quiet,
     [switch]$NoElevate,
+    [switch]$MsiManaged,
     [switch]$PauseOnExit,
     [switch]$AddCommandShim,
     [switch]$RemoveCommandShim,
     [switch]$AddWindowsTerminalProfile,
     [switch]$RemoveWindowsTerminalProfile,
+    [switch]$AddExplorerContextMenu,
+    [switch]$RemoveExplorerContextMenu,
+    [switch]$AddShAssociation,
+    [switch]$RemoveShAssociation,
+    [string[]]$AddEnvironmentProfile = @(),
+    [string[]]$RemoveEnvironmentProfile = @(),
     [string[]]$AddCommonTool = @(),
     [string[]]$RemoveCommonTool = @()
 )
@@ -32,13 +55,92 @@ try {
 $env:LANG = 'C.UTF-8'
 $env:LC_ALL = 'C.UTF-8'
 
-$Script:ProductName = 'Windows Zsh Installer'
-$Script:InstallerVersion = '0.1.9'
+$Script:ScriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$Script:DefaultMuiStrings = @{
+    ProductName = 'Windows Zsh Installer'
+    ShortcutDefaultName = 'Zsh Prompt'
+    ShortcutDefaultFileName = 'Zsh Prompt.lnk'
+    ShortcutDefaultDescriptionFormat = 'MSYS2 {0} zsh prompt'
+    ShortcutEnvironmentNameFormat = 'Zsh Prompt ({0})'
+    ShortcutEnvironmentFileNameFormat = 'Zsh Prompt ({0}).lnk'
+    ShortcutEnvironmentDescriptionFormat = 'MSYS2 {0} zsh prompt'
+    WindowsTerminalDefaultProfileName = 'Zsh Prompt'
+    WindowsTerminalEnvironmentProfileNameFormat = 'Zsh Prompt ({0})'
+    ShellExplorerOpenHereVerb = 'Open Zsh Prompt here'
+    ShellShRunWithZshVerb = 'Run with Zsh'
+}
+
+function Import-MuiStringTable {
+    param([string]$CultureName)
+
+    $strings = @{}
+    foreach ($key in $Script:DefaultMuiStrings.Keys) {
+        $strings[$key] = $Script:DefaultMuiStrings[$key]
+    }
+
+    $resourceRoot = Join-Path $Script:ScriptRoot 'resources'
+    $candidateCultures = [System.Collections.ArrayList]::new()
+    if ($CultureName) {
+        [void]$candidateCultures.Add($CultureName)
+        try {
+            $culture = [System.Globalization.CultureInfo]::GetCultureInfo($CultureName)
+            if ($culture.Parent -and $culture.Parent.Name) {
+                [void]$candidateCultures.Add($culture.Parent.Name)
+            }
+        } catch {
+        }
+    }
+    [void]$candidateCultures.Add('en-US')
+
+    foreach ($culture in @($candidateCultures | Select-Object -Unique)) {
+        $path = Join-Path (Join-Path $resourceRoot $culture) 'strings.psd1'
+        if (-not (Test-Path -LiteralPath $path)) {
+            continue
+        }
+
+        $loaded = Import-PowerShellDataFile -LiteralPath $path
+        foreach ($key in $loaded.Keys) {
+            if ($null -ne $loaded[$key]) {
+                $strings[$key] = [string]$loaded[$key]
+            }
+        }
+    }
+
+    return $strings
+}
+
+function Get-MuiString {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    if ($Script:MuiStrings.ContainsKey($Name)) {
+        return $Script:MuiStrings[$Name]
+    }
+    if ($Script:DefaultMuiStrings.ContainsKey($Name)) {
+        return $Script:DefaultMuiStrings[$Name]
+    }
+    throw "Missing MUI string resource: $Name"
+}
+
+function Format-MuiString {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [object[]]$Arguments = @()
+    )
+
+    return [string]::Format([System.Globalization.CultureInfo]::InvariantCulture, (Get-MuiString -Name $Name), $Arguments)
+}
+
+$Script:MuiStrings = Import-MuiStringTable -CultureName ([System.Globalization.CultureInfo]::CurrentUICulture.Name)
+$Script:ProductName = Get-MuiString -Name 'ProductName'
+$Script:InstallerVersion = '0.1.36'
 $Script:Msys2Release = '2026-03-22'
 $Script:Msys2ReleaseStamp = $Script:Msys2Release -replace '-', ''
 $Script:Msys2ReleaseBaseUrl = "https://github.com/msys2/msys2-installer/releases/download/$Script:Msys2Release"
 
-$Script:ScriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $Script:AssetsDir = Join-Path $Script:ScriptRoot 'assets'
 $Script:DownloadDir = Join-Path ([System.IO.Path]::GetTempPath()) 'WindowsZshInstaller'
 $Script:ProgramDataRoot = [Environment]::GetFolderPath('CommonApplicationData')
@@ -48,13 +150,20 @@ if (-not $Script:ProgramDataRoot) {
 $Script:ProductDataRoot = Join-Path $Script:ProgramDataRoot 'WindowsZshInstaller'
 $Script:LogsDir = Join-Path $Script:ProductDataRoot 'logs'
 $Script:ShimRoot = Join-Path $Script:ProductDataRoot 'bin'
+$Script:Msys2ExtractParent = Join-Path $Script:ProductDataRoot 'extract'
 $Script:ZshShimPath = Join-Path $Script:ShimRoot 'zsh.cmd'
 $Script:InstallStatePath = Join-Path $Script:ProductDataRoot 'install-state.json'
+$Script:MsiSessionStatePath = Join-Path $Script:ProductDataRoot 'msi-session-state.json'
 $Script:WindowsTerminalFragmentRoot = Join-Path $Script:ProgramDataRoot 'Microsoft\Windows Terminal\Fragments\WindowsZshInstaller'
 $Script:WindowsTerminalFragmentPath = Join-Path $Script:WindowsTerminalFragmentRoot 'zsh-prompt.json'
+$Script:WindowsTerminalFragmentIconPath = Join-Path $Script:WindowsTerminalFragmentRoot 'msys2.ico'
 $Script:WindowsTerminalFragmentNamespaceGuid = [Guid]'{f65ddb7e-706b-4499-8a50-40313caf510a}'
-$Script:WindowsTerminalProfileName = 'Zsh Prompt'
+$Script:WindowsTerminalProfileName = Get-MuiString -Name 'WindowsTerminalDefaultProfileName'
 $Script:MachineEnvironmentKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$Script:MsiUninstallRegistryRoots = @(
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+)
 $Script:CommonToolFeatureOrder = @('git', 'openssh')
 $Script:CommonToolFeatures = [ordered]@{
     git = [pscustomobject]@{
@@ -236,9 +345,54 @@ $Script:Msys2Environment = $Script:InstallStrategy.Msys2Environment
 $Script:OptLinks = @($Script:InstallStrategy.OptLinks)
 $Script:Msys2Root = Join-Path $Script:ProgramFilesFolders.Native 'MSYS2'
 $Script:Msys2OptRoot = Join-Path (Join-Path $Script:OptRoot $Script:InstallStrategy.Msys2LinkName) 'MSYS2'
-$Script:ShortcutName = 'Zsh Prompt.lnk'
+$Script:Msys2InternalShimRoot = Join-Path $Script:Msys2Root 'usr\local\lib\windows-zsh-installer\shims'
+$Script:Msys2InternalShimProfilePath = Join-Path $Script:Msys2Root 'etc\profile.d\windows-zsh-installer-shims.sh'
+$Script:ShortcutName = Get-MuiString -Name 'ShortcutDefaultFileName'
 $Script:CommonPrograms = [Environment]::GetFolderPath('CommonPrograms')
 $Script:ShortcutPath = Join-Path $Script:CommonPrograms $Script:ShortcutName
+$Script:RegistryClassesRoot = 'HKLM:\Software\Classes'
+$Script:ExplorerContextMenuKeyName = 'WindowsZshInstaller.OpenZshPromptHere'
+$Script:ShAssociationKeyName = 'WindowsZshInstaller.RunWithZsh'
+$Script:RunShWithZshPath = Join-Path $Script:ShimRoot 'run-sh-with-zsh.cmd'
+$Script:EnvironmentProfileFeatureOrder = @('msys', 'mingw32', 'mingw64', 'clang64', 'clangarm64')
+$Script:EnvironmentProfileFeatures = [ordered]@{
+    msys = [pscustomobject]@{
+        DisplayName = 'MSYS'
+        ShellArg = 'msys'
+        ShortcutName = Format-MuiString -Name 'ShortcutEnvironmentFileNameFormat' -Arguments 'MSYS'
+        ProfileName = Format-MuiString -Name 'WindowsTerminalEnvironmentProfileNameFormat' -Arguments 'MSYS'
+        IconCandidates = @('msys2.ico')
+    }
+    mingw32 = [pscustomobject]@{
+        DisplayName = 'MINGW32'
+        ShellArg = 'mingw32'
+        ShortcutName = Format-MuiString -Name 'ShortcutEnvironmentFileNameFormat' -Arguments 'MINGW32'
+        ProfileName = Format-MuiString -Name 'WindowsTerminalEnvironmentProfileNameFormat' -Arguments 'MINGW32'
+        IconCandidates = @('mingw32.ico', 'msys2.ico')
+    }
+    mingw64 = [pscustomobject]@{
+        DisplayName = 'MINGW64'
+        ShellArg = 'mingw64'
+        ShortcutName = Format-MuiString -Name 'ShortcutEnvironmentFileNameFormat' -Arguments 'MINGW64'
+        ProfileName = Format-MuiString -Name 'WindowsTerminalEnvironmentProfileNameFormat' -Arguments 'MINGW64'
+        IconCandidates = @('mingw64.ico', 'msys2.ico')
+    }
+    clang64 = [pscustomobject]@{
+        DisplayName = 'CLANG64'
+        ShellArg = 'clang64'
+        ShortcutName = Format-MuiString -Name 'ShortcutEnvironmentFileNameFormat' -Arguments 'CLANG64'
+        ProfileName = Format-MuiString -Name 'WindowsTerminalEnvironmentProfileNameFormat' -Arguments 'CLANG64'
+        IconCandidates = @('clang64.ico', 'msys2.ico')
+    }
+    clangarm64 = [pscustomobject]@{
+        DisplayName = 'CLANGARM64'
+        ShellArg = 'clangarm64'
+        ShortcutName = Format-MuiString -Name 'ShortcutEnvironmentFileNameFormat' -Arguments 'CLANGARM64'
+        ProfileName = Format-MuiString -Name 'WindowsTerminalEnvironmentProfileNameFormat' -Arguments 'CLANGARM64'
+        IconCandidates = @('clangarm64.ico', 'msys2.ico')
+    }
+}
+$Script:EnvironmentProfileSelectionOverrides = @{}
 
 function Get-WritableLogDirectory {
     $candidateDirs = @(
@@ -346,10 +500,27 @@ function Restart-ElevatedIfNeeded {
     )
     if ($Quiet) { $args += '-Quiet' }
     if ($PauseOnExit) { $args += '-PauseOnExit' }
+    if ($MsiManaged) { $args += '-MsiManaged' }
+    if ($PhaseName) {
+        $args += '-PhaseName'
+        $args += $PhaseName
+    }
     if ($AddCommandShim) { $args += '-AddCommandShim' }
     if ($RemoveCommandShim) { $args += '-RemoveCommandShim' }
     if ($AddWindowsTerminalProfile) { $args += '-AddWindowsTerminalProfile' }
     if ($RemoveWindowsTerminalProfile) { $args += '-RemoveWindowsTerminalProfile' }
+    if ($AddExplorerContextMenu) { $args += '-AddExplorerContextMenu' }
+    if ($RemoveExplorerContextMenu) { $args += '-RemoveExplorerContextMenu' }
+    if ($AddShAssociation) { $args += '-AddShAssociation' }
+    if ($RemoveShAssociation) { $args += '-RemoveShAssociation' }
+    foreach ($profile in $AddEnvironmentProfile) {
+        $args += '-AddEnvironmentProfile'
+        $args += $profile
+    }
+    foreach ($profile in $RemoveEnvironmentProfile) {
+        $args += '-RemoveEnvironmentProfile'
+        $args += $profile
+    }
     foreach ($tool in $AddCommonTool) {
         $args += '-AddCommonTool'
         $args += $tool
@@ -359,7 +530,11 @@ function Restart-ElevatedIfNeeded {
         $args += $tool
     }
 
-    $process = Start-Process -FilePath $powershell -ArgumentList $args -Verb RunAs -Wait -PassThru
+    try {
+        $process = Start-Process -FilePath $powershell -ArgumentList $args -Verb RunAs -Wait -PassThru
+    } catch {
+        Stop-WithMessage "Could not request administrator approval. Run this command from an elevated administrator shell, or start it from an interactive Explorer session. Last error: $($_.Exception.Message)"
+    }
     exit $process.ExitCode
 }
 
@@ -478,6 +653,234 @@ function Assert-SafeMsys2Root {
     if ($root -ne $expected) {
         Stop-WithMessage "Refusing to remove unexpected MSYS2 root: $Script:Msys2Root."
     }
+}
+
+function Assert-SafeMsys2ExtractedRoot {
+    param([string]$Path)
+
+    $root = Normalize-PathText $Path
+    $expectedRoots = @(
+        (Normalize-PathText (Join-Path $Script:Msys2ExtractParent $Script:InstallStrategy.Msys2ExtractedDirectoryName)),
+        (Normalize-PathText (Join-Path $Script:ProgramFilesFolders.Native $Script:InstallStrategy.Msys2ExtractedDirectoryName))
+    )
+    if ($root -notin $expectedRoots) {
+        Stop-WithMessage "Refusing to remove unexpected MSYS2 extracted root: $Path."
+    }
+}
+
+function Initialize-RestartManagerApi {
+    if ('WindowsZshInstallerRestartManagerNative' -as [type]) {
+        return
+    }
+
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public enum WindowsZshInstallerRmAppType {
+    Unknown = 0,
+    MainWindow = 1,
+    OtherWindow = 2,
+    Service = 3,
+    Explorer = 4,
+    Console = 5,
+    Critical = 1000
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct WindowsZshInstallerRmUniqueProcess {
+    public int dwProcessId;
+    public long ProcessStartTime;
+}
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct WindowsZshInstallerRmProcessInfo {
+    public WindowsZshInstallerRmUniqueProcess Process;
+
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+    public string strAppName;
+
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+    public string strServiceShortName;
+
+    public WindowsZshInstallerRmAppType ApplicationType;
+    public uint AppStatus;
+    public uint TSSessionId;
+
+    [MarshalAs(UnmanagedType.Bool)]
+    public bool bRestartable;
+}
+
+public static class WindowsZshInstallerRestartManagerNative {
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    public static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    public static extern int RmRegisterResources(
+        uint dwSessionHandle,
+        uint nFiles,
+        string[] rgsFilenames,
+        uint nApplications,
+        WindowsZshInstallerRmUniqueProcess[] rgApplications,
+        uint nServices,
+        string[] rgsServiceNames);
+
+    [DllImport("rstrtmgr.dll")]
+    public static extern int RmGetList(
+        uint dwSessionHandle,
+        out uint pnProcInfoNeeded,
+        ref uint pnProcInfo,
+        [In, Out] WindowsZshInstallerRmProcessInfo[] rgAffectedApps,
+        ref uint lpdwRebootReasons);
+
+    [DllImport("rstrtmgr.dll")]
+    public static extern int RmEndSession(uint pSessionHandle);
+}
+"@
+}
+
+function Get-ManagedDeletionProbeFiles {
+    param([string]$Path)
+
+    $files = [System.Collections.ArrayList]::new()
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return $files.ToArray()
+    }
+
+    $relativePaths = @(
+        'msys2_shell.cmd',
+        'usr\bin\msys-2.0.dll',
+        'usr\bin\bash.exe',
+        'usr\bin\zsh.exe',
+        'usr\bin\pacman.exe',
+        'usr\bin\gpg.exe',
+        'usr\bin\ssh.exe',
+        'ucrt64\bin\curl.exe',
+        'ucrt64\bin\git.exe',
+        'ucrt64\bin\ssh.exe'
+    )
+
+    foreach ($relativePath in $relativePaths) {
+        $candidate = Join-Path $Path $relativePath
+        if (Test-Path -LiteralPath $candidate) {
+            [void]$files.Add((Get-Item -LiteralPath $candidate -Force).FullName)
+        }
+    }
+
+    return $files.ToArray()
+}
+
+function Add-RestartManagerUser {
+    param(
+        [System.Collections.IDictionary]$Seen,
+        [System.Collections.ArrayList]$Users,
+        [object]$ProcessInfo
+    )
+
+    $processId = [int]$ProcessInfo.Process.dwProcessId
+    if ($Seen.ContainsKey($processId)) {
+        return
+    }
+
+    $Seen[$processId] = $true
+    [void]$Users.Add([pscustomobject]@{
+        ProcessId = $processId
+        Name = $ProcessInfo.strAppName
+        ApplicationType = $ProcessInfo.ApplicationType.ToString()
+        ServiceName = $ProcessInfo.strServiceShortName
+        Restartable = [bool]$ProcessInfo.bRestartable
+    })
+}
+
+function Get-RestartManagerFileUsers {
+    param([string[]]$Files)
+
+    $users = [System.Collections.ArrayList]::new()
+    $seen = @{}
+    if (-not $Files -or $Files.Count -eq 0) {
+        return $users.ToArray()
+    }
+
+    try {
+        Initialize-RestartManagerApi
+    } catch {
+        Write-InstallerEvent -Type warning -Phase 'clean' -Percent -1 -Message "Restart Manager is unavailable for file-in-use checks: $($_.Exception.Message)"
+        return $users.ToArray()
+    }
+
+    $chunkSize = 128
+    for ($offset = 0; $offset -lt $Files.Count; $offset += $chunkSize) {
+        $count = [Math]::Min($chunkSize, $Files.Count - $offset)
+        $chunk = [string[]]($Files[$offset..($offset + $count - 1)])
+        $sessionHandle = [uint32]0
+        $sessionKey = [Guid]::NewGuid().ToString('N')
+
+        $result = [WindowsZshInstallerRestartManagerNative]::RmStartSession([ref]$sessionHandle, 0, $sessionKey)
+        if ($result -ne 0) {
+            Write-InstallerEvent -Type warning -Phase 'clean' -Percent -1 -Message "Restart Manager could not start a session for file-in-use checks. Error: $result."
+            continue
+        }
+
+        try {
+            $result = [WindowsZshInstallerRestartManagerNative]::RmRegisterResources($sessionHandle, [uint32]$chunk.Count, $chunk, 0, $null, 0, $null)
+            if ($result -ne 0) {
+                Write-InstallerEvent -Type warning -Phase 'clean' -Percent -1 -Message "Restart Manager could not register $($chunk.Count) file(s) for in-use checks. Error: $result."
+                continue
+            }
+
+            $needed = [uint32]0
+            $returned = [uint32]0
+            $rebootReasons = [uint32]0
+            $result = [WindowsZshInstallerRestartManagerNative]::RmGetList($sessionHandle, [ref]$needed, [ref]$returned, $null, [ref]$rebootReasons)
+            if ($result -eq 234 -and $needed -gt 0) {
+                $returned = $needed
+                $processInfo = New-Object WindowsZshInstallerRmProcessInfo[] $needed
+                $result = [WindowsZshInstallerRestartManagerNative]::RmGetList($sessionHandle, [ref]$needed, [ref]$returned, $processInfo, [ref]$rebootReasons)
+                if ($result -eq 0) {
+                    for ($i = 0; $i -lt $returned; $i++) {
+                        Add-RestartManagerUser -Seen $seen -Users $users -ProcessInfo $processInfo[$i]
+                    }
+                } else {
+                    Write-InstallerEvent -Type warning -Phase 'clean' -Percent -1 -Message "Restart Manager could not retrieve file-in-use process details. Error: $result."
+                }
+            } elseif ($result -ne 0) {
+                Write-InstallerEvent -Type warning -Phase 'clean' -Percent -1 -Message "Restart Manager file-in-use query failed. Error: $result."
+            }
+        } finally {
+            [WindowsZshInstallerRestartManagerNative]::RmEndSession($sessionHandle) | Out-Null
+        }
+    }
+
+    return $users.ToArray()
+}
+
+function Assert-ManagedDeletionPathNotInUse {
+    param(
+        [string]$Path,
+        [string]$Description
+    )
+
+    $files = @(Get-ManagedDeletionProbeFiles -Path $Path)
+    if ($files.Count -eq 0) {
+        return
+    }
+
+    Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Checking $($files.Count) high-risk file(s) under $Path for in-use resources before deletion."
+    $users = @(Get-RestartManagerFileUsers -Files $files)
+    if ($users.Count -eq 0) {
+        return
+    }
+
+    $details = @(
+        $users |
+            Select-Object -First 8 |
+            ForEach-Object {
+                $name = if ($_.Name) { $_.Name } else { 'unknown application' }
+                "{0} (PID {1}, {2})" -f $name, $_.ProcessId, $_.ApplicationType
+            }
+    )
+    $suffix = if ($users.Count -gt 8) { " and $($users.Count - 8) more" } else { '' }
+    Stop-WithMessage "$Description contains files currently in use, so uninstall cannot remove it safely. Close the listed applications and run uninstall again. In use by: $($details -join '; ')$suffix."
 }
 
 function Assert-SafeProductDataPath {
@@ -649,6 +1052,155 @@ function Set-MachineDataDirectoryAcl {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+function Add-DirectoryReadRuleIfMissing {
+    param(
+        [string]$Path,
+        [string]$Sid
+    )
+
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+
+    $targetSid = [System.Security.Principal.SecurityIdentifier]::new($Sid)
+    $acl = Get-Acl -LiteralPath $Path
+    $targetRights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $hasRule = $false
+    foreach ($rule in $acl.Access) {
+        try {
+            $ruleSid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+        } catch {
+            continue
+        }
+        if ($ruleSid.Value -eq $targetSid.Value -and
+            $rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            (($rule.FileSystemRights -band $targetRights) -eq $targetRights)) {
+            $hasRule = $true
+            break
+        }
+    }
+
+    if (-not $hasRule) {
+        $acl.AddAccessRule((New-DirectoryAccessRule -Sid $Sid -Rights $targetRights))
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+}
+
+function Set-WindowsTerminalFragmentDirectoryAcl {
+    param([string]$Path)
+
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+
+    $fragmentsRoot = Split-Path -Parent $Path
+    $terminalRoot = Split-Path -Parent $fragmentsRoot
+    foreach ($ancestor in @($terminalRoot, $fragmentsRoot)) {
+        Add-DirectoryReadRuleIfMissing -Path $ancestor -Sid 'S-1-15-2-1'
+        Add-DirectoryReadRuleIfMissing -Path $ancestor -Sid 'S-1-15-2-2'
+    }
+
+    $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-18' -Rights ([System.Security.AccessControl.FileSystemRights]::FullControl)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-32-544' -Rights ([System.Security.AccessControl.FileSystemRights]::FullControl)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-1-0' -Rights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-5-32-545' -Rights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-15-2-1' -Rights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)))
+    $acl.AddAccessRule((New-DirectoryAccessRule -Sid 'S-1-15-2-2' -Rights ([System.Security.AccessControl.FileSystemRights]::ReadAndExecute)))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function ConvertTo-ProcessArgument {
+    param([AllowNull()][string]$Argument)
+
+    if ($null -eq $Argument -or $Argument.Length -eq 0) {
+        return '""'
+    }
+    if ($Argument -notmatch '[\s"]') {
+        return $Argument
+    }
+
+    $quoted = [System.Text.StringBuilder]::new()
+    [void]$quoted.Append('"')
+    $backslashes = 0
+    foreach ($character in $Argument.ToCharArray()) {
+        if ($character -eq '\') {
+            $backslashes++
+            continue
+        }
+
+        if ($character -eq '"') {
+            if ($backslashes -gt 0) {
+                [void]$quoted.Append(('\' * ($backslashes * 2)))
+                $backslashes = 0
+            }
+            [void]$quoted.Append('\"')
+            continue
+        }
+
+        if ($backslashes -gt 0) {
+            [void]$quoted.Append(('\' * $backslashes))
+            $backslashes = 0
+        }
+        [void]$quoted.Append($character)
+    }
+
+    if ($backslashes -gt 0) {
+        [void]$quoted.Append(('\' * ($backslashes * 2)))
+    }
+    [void]$quoted.Append('"')
+    return $quoted.ToString()
+}
+
+function Join-ProcessArguments {
+    param([string[]]$Arguments)
+
+    return (@($Arguments) | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' '
+}
+
+function Invoke-FileDownload {
+    param(
+        [string]$Uri,
+        [string]$Destination,
+        [string]$Phase = 'download'
+    )
+
+    Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message "Downloading: $Uri -> $Destination"
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {
+    }
+
+    $parent = Split-Path -Parent $Destination
+    if ($parent) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+
+    $temp = "$Destination.tmp"
+    $lastError = $null
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        $client = [System.Net.WebClient]::new()
+        try {
+            $client.Headers['User-Agent'] = "WindowsZshInstaller/$Script:InstallerVersion"
+            if (Test-Path -LiteralPath $temp) {
+                Remove-Item -LiteralPath $temp -Force
+            }
+            $client.DownloadFile($Uri, $temp)
+            Move-Item -LiteralPath $temp -Destination $Destination -Force
+            Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message "Downloaded $Destination."
+            return
+        } catch {
+            $lastError = $_.Exception.Message
+            Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message "Download attempt $attempt failed: $lastError"
+            if ($attempt -lt 5) {
+                Start-Sleep -Seconds 2
+            }
+        } finally {
+            $client.Dispose()
+        }
+    }
+
+    Stop-WithMessage "Download failed after 5 attempts: $Uri. Last error: $lastError"
+}
+
 function Invoke-LoggedProcess {
     param(
         [string]$FilePath,
@@ -659,17 +1211,45 @@ function Invoke-LoggedProcess {
     $display = $FilePath + ' ' + ($Arguments -join ' ')
     Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message "Running: $display"
 
-    $oldErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = Join-ProcessArguments -Arguments $Arguments
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $stdoutText = ''
+    $stderrText = ''
     try {
-        $output = & $FilePath @Arguments 2>&1
-        $exitCode = $LASTEXITCODE
+        try {
+            [void]$process.Start()
+        } catch {
+            Stop-WithMessage "Could not start $FilePath`: $($_.Exception.Message)"
+        }
+
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        $stdoutText = $stdoutTask.Result
+        $stderrText = $stderrTask.Result
+        $exitCode = $process.ExitCode
     } finally {
-        $ErrorActionPreference = $oldErrorActionPreference
+        $process.Dispose()
     }
-    foreach ($line in $output) {
-        if ($null -ne $line -and [string]$line -ne '') {
-            Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message ([string]$line)
+
+    foreach ($text in @($stdoutText, $stderrText)) {
+        if ([string]::IsNullOrEmpty($text)) {
+            continue
+        }
+
+        foreach ($line in ($text -split "(`r`n|`n|`r)")) {
+            if (-not [string]::IsNullOrWhiteSpace($line)) {
+                Write-InstallerEvent -Type log -Phase $Phase -Percent -1 -Message ([string]$line).TrimEnd()
+            }
         }
     }
 
@@ -754,13 +1334,31 @@ function Install-CommonToolFeatures {
         return
     }
 
-    $packages = @(Get-CommonToolPackages $featureNames)
-    if ($packages.Count -eq 0) {
-        return
-    }
-
-    Invoke-Msys2BashCommand -Command ('pacman -S --needed --noconfirm ' + ($packages -join ' ')) -Phase 'packages'
     foreach ($name in $featureNames) {
+        $feature = $Script:CommonToolFeatures[$name]
+        $packages = @(Get-CommonToolPackages @($name))
+        if ($packages.Count -eq 0) {
+            continue
+        }
+
+        Write-InstallerEvent -Type progress -Phase 'packages' -Percent 78 -Message "Installing $($feature.DisplayName) for the MSYS2 zsh environment."
+        $packageList = $packages -join ' '
+        $command = @'
+missing=""
+for package in __PACKAGES__; do
+  if pacman -Qq "$package" >/dev/null 2>&1; then
+    echo "Common tool package $package is already installed."
+  else
+    missing="$missing $package"
+  fi
+done
+if [ -n "$missing" ]; then
+  pacman -S --needed --noconfirm $missing
+else
+  echo "All requested common tool packages are already installed."
+fi
+'@.Replace('__PACKAGES__', $packageList)
+        Invoke-Msys2BashCommand -Command $command -Phase 'packages'
         $Script:CommonToolSelectionOverrides[$name] = $true
     }
 }
@@ -823,11 +1421,84 @@ function Get-SelectedCommonToolNames {
     return $selected
 }
 
+function Resolve-EnvironmentProfileNames {
+    param([string[]]$Names)
+
+    $resolved = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in @($Names)) {
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            continue
+        }
+
+        $normalized = $name.Trim().ToLowerInvariant()
+        if ($normalized -eq 'all') {
+            foreach ($profileName in $Script:EnvironmentProfileFeatureOrder) {
+                if (-not $resolved.Contains($profileName)) {
+                    $resolved.Add($profileName)
+                }
+            }
+            continue
+        }
+
+        if (-not $Script:EnvironmentProfileFeatures.Contains($normalized)) {
+            Stop-WithMessage "Unknown MSYS2 environment profile: $name."
+        }
+        if (-not $resolved.Contains($normalized)) {
+            $resolved.Add($normalized)
+        }
+    }
+
+    return $resolved.ToArray()
+}
+
+function Get-EnvironmentProfileSelectionForState {
+    $selection = [ordered]@{}
+    foreach ($name in $Script:EnvironmentProfileFeatureOrder) {
+        $selection[$name] = $false
+    }
+
+    $existing = Get-InstallState
+    if ($existing -and
+        $existing.PSObject.Properties['optionalFeatures'] -and
+        $existing.optionalFeatures -and
+        $existing.optionalFeatures.PSObject.Properties['environmentProfiles'] -and
+        $existing.optionalFeatures.environmentProfiles) {
+        foreach ($name in $Script:EnvironmentProfileFeatureOrder) {
+            if ($existing.optionalFeatures.environmentProfiles.PSObject.Properties[$name]) {
+                $selection[$name] = [bool]$existing.optionalFeatures.environmentProfiles.$name
+            }
+        }
+    }
+
+    foreach ($name in $Script:EnvironmentProfileSelectionOverrides.Keys) {
+        $selection[$name] = [bool]$Script:EnvironmentProfileSelectionOverrides[$name]
+    }
+
+    return $selection
+}
+
+function Get-SelectedEnvironmentProfileNames {
+    $selection = Get-EnvironmentProfileSelectionForState
+    $selected = @()
+    foreach ($name in $Script:EnvironmentProfileFeatureOrder) {
+        if ([bool]$selection[$name]) {
+            $selected += $name
+        }
+    }
+    return $selected
+}
+
 function Test-AnyOptionalFeatureSwitch {
     return ($AddCommandShim -or
         $RemoveCommandShim -or
         $AddWindowsTerminalProfile -or
         $RemoveWindowsTerminalProfile -or
+        $AddExplorerContextMenu -or
+        $RemoveExplorerContextMenu -or
+        $AddShAssociation -or
+        $RemoveShAssociation -or
+        @($AddEnvironmentProfile).Count -gt 0 -or
+        @($RemoveEnvironmentProfile).Count -gt 0 -or
         @($AddCommonTool).Count -gt 0 -or
         @($RemoveCommonTool).Count -gt 0)
 }
@@ -838,6 +1509,16 @@ function Assert-CommonToolRequestIsConsistent {
     foreach ($name in $addNames) {
         if ($removeNames -contains $name) {
             Stop-WithMessage "Cannot both add and remove common tool feature: $name."
+        }
+    }
+}
+
+function Assert-EnvironmentProfileRequestIsConsistent {
+    $addNames = @(Resolve-EnvironmentProfileNames $AddEnvironmentProfile)
+    $removeNames = @(Resolve-EnvironmentProfileNames $RemoveEnvironmentProfile)
+    foreach ($name in $addNames) {
+        if ($removeNames -contains $name) {
+            Stop-WithMessage "Cannot both add and remove MSYS2 environment profile: $name."
         }
     }
 }
@@ -861,8 +1542,17 @@ function Get-Msys2Payload {
         $payloadUrl = "$Script:Msys2ReleaseBaseUrl/$Script:Msys2PayloadFile"
         $shaUrl = "$Script:Msys2ReleaseBaseUrl/$Script:Msys2PayloadShaFile"
 
-        Invoke-LoggedProcess -FilePath 'curl.exe' -Arguments @('--silent', '--show-error', '-L', '--retry', '5', '--retry-delay', '2', '--fail', '-o', $shaFile, $shaUrl) -Phase 'download'
-        Invoke-LoggedProcess -FilePath 'curl.exe' -Arguments @('--silent', '--show-error', '-L', '--retry', '5', '--retry-delay', '2', '--fail', '-o', $payload, $payloadUrl) -Phase 'download'
+        if (Test-Path -LiteralPath $shaFile) {
+            Write-InstallerEvent -Type log -Phase 'download' -Percent -1 -Message "Using cached MSYS2 checksum $shaFile."
+        } else {
+            Invoke-FileDownload -Uri $shaUrl -Destination $shaFile -Phase 'download'
+        }
+
+        if (Test-Path -LiteralPath $payload) {
+            Write-InstallerEvent -Type log -Phase 'download' -Percent -1 -Message "Using cached MSYS2 payload $payload."
+        } else {
+            Invoke-FileDownload -Uri $payloadUrl -Destination $payload -Phase 'download'
+        }
     }
 
     if (-not (Test-Path -LiteralPath $shaFile)) {
@@ -963,6 +1653,110 @@ function Set-UserRuntimeMounts {
     Write-InstallerEvent -Type log -Phase 'config' -Percent -1 -Message 'Configured user-writable runtime mounts.'
 }
 
+function Set-Msys2InternalCommandShims {
+    $profileDir = Split-Path -Parent $Script:Msys2InternalShimProfilePath
+    New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $Script:Msys2InternalShimRoot | Out-Null
+
+    $profileContent = @(
+        '# Managed by Windows Zsh Installer.',
+        '# Expose installer-owned command shims only inside MSYS2 environments.',
+        '',
+        '_wzi_shim_dir=/usr/local/lib/windows-zsh-installer/shims',
+        '',
+        'if [ "${WZI_CMD_SHIM:-1}" != "0" ] && [ -d "$_wzi_shim_dir" ]; then',
+        '  case ":$PATH:" in',
+        '    *:"$_wzi_shim_dir":*) ;;',
+        '    *) PATH="$_wzi_shim_dir:$PATH"; export PATH ;;',
+        '  esac',
+        'fi',
+        '',
+        'unset _wzi_shim_dir',
+        ''
+    )
+
+    $cmdShimContent = @(
+        '#!/bin/sh',
+        '# Managed by Windows Zsh Installer.',
+        '# MSYS2-only shim for launching the real Windows cmd.exe.',
+        '',
+        '_wzi_to_posix_path() {',
+        '  if command -v cygpath >/dev/null 2>&1; then',
+        '    cygpath -u "$1" 2>/dev/null && return 0',
+        '  fi',
+        '  printf ''%s\n'' "$1"',
+        '}',
+        '',
+        '_wzi_cmd_exe_path() {',
+        '  if [ -n "${COMSPEC:-}" ]; then',
+        '    _wzi_to_posix_path "$COMSPEC"',
+        '    return 0',
+        '  fi',
+        '',
+        '  _wzi_windows_root="${WINDIR:-${SystemRoot:-C:\\Windows}}"',
+        '  _wzi_to_posix_path "${_wzi_windows_root}\\System32\\cmd.exe"',
+        '}',
+        '',
+        '_wzi_reg_exe_path() {',
+        '  if command -v reg.exe >/dev/null 2>&1; then',
+        '    command -v reg.exe',
+        '    return 0',
+        '  fi',
+        '',
+        '  _wzi_windows_root="${WINDIR:-${SystemRoot:-C:\\Windows}}"',
+        '  _wzi_to_posix_path "${_wzi_windows_root}\\System32\\reg.exe"',
+        '}',
+        '',
+        '_wzi_read_reg_prompt() {',
+        '  _wzi_reg_exe="$(_wzi_reg_exe_path)"',
+        '  _wzi_reg_output="$("$_wzi_reg_exe" query "$1" /v PROMPT 2>/dev/null)" || return 1',
+        '  printf ''%s\n'' "$_wzi_reg_output" | tr -d ''\r'' | sed -n ''s/^[[:space:]]*PROMPT[[:space:]][[:space:]]*REG_[^[:space:]][^[:space:]]*[[:space:]][[:space:]]*//p'' | tail -n 1',
+        '}',
+        '',
+        '_wzi_restore_cmd_prompt() {',
+        '  if [ "${WZI_CMD_PROMPT_PASSTHROUGH:-0}" = "1" ]; then',
+        '    return 0',
+        '  fi',
+        '',
+        '  if [ "${WZI_CMD_PROMPT+x}" = "x" ]; then',
+        '    PROMPT=$WZI_CMD_PROMPT',
+        '    export PROMPT',
+        '    return 0',
+        '  fi',
+        '',
+        '  if _wzi_prompt="$(_wzi_read_reg_prompt ''HKCU\Environment'')" && [ -n "$_wzi_prompt" ]; then',
+        '    PROMPT=$_wzi_prompt',
+        '    export PROMPT',
+        '    return 0',
+        '  fi',
+        '',
+        '  if _wzi_prompt="$(_wzi_read_reg_prompt ''HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'')" && [ -n "$_wzi_prompt" ]; then',
+        '    PROMPT=$_wzi_prompt',
+        '    export PROMPT',
+        '    return 0',
+        '  fi',
+        '',
+        '  unset PROMPT',
+        '}',
+        '',
+        '_wzi_cmd() {',
+        '  _wzi_cmd_exe="$(_wzi_cmd_exe_path)"',
+        '  export MSYS2_ARG_CONV_EXCL="*"',
+        '  _wzi_restore_cmd_prompt',
+        '',
+        '  exec "$_wzi_cmd_exe" "$@"',
+        '}',
+        '',
+        '_wzi_cmd "$@"',
+        ''
+    )
+
+    $cmdShimPath = Join-Path $Script:Msys2InternalShimRoot 'cmd.exe'
+    [System.IO.File]::WriteAllText($Script:Msys2InternalShimProfilePath, (($profileContent -join "`n") + "`n"), $Script:Utf8NoBom)
+    [System.IO.File]::WriteAllText($cmdShimPath, (($cmdShimContent -join "`n") + "`n"), $Script:Utf8NoBom)
+    Write-InstallerEvent -Type log -Phase 'config' -Percent -1 -Message 'Installed MSYS2-only command shims.'
+}
+
 function Set-GlobalZshDefaults {
     $zshDir = Join-Path $Script:Msys2Root 'etc\zsh'
     $zshrcPath = Join-Path $zshDir 'zshrc'
@@ -984,6 +1778,10 @@ function Set-GlobalZshDefaults {
         '  SAVEHIST="${SAVEHIST:-10000}"',
         '  setopt autocd hist_ignore_dups share_history',
         '',
+        '  if [[ -r /etc/profile.d/windows-zsh-installer-shims.sh ]]; then',
+        '    source /etc/profile.d/windows-zsh-installer-shims.sh',
+        '  fi',
+        '',
         "  PROMPT='%F{cyan}%n@%m%f:%F{yellow}%~%f %# '",
         'fi',
         ''
@@ -994,34 +1792,147 @@ function Set-GlobalZshDefaults {
     Write-InstallerEvent -Type log -Phase 'config' -Percent -1 -Message 'Installed machine-level zsh defaults.'
 }
 
-function New-ZshShortcut {
-    New-Item -ItemType Directory -Force -Path $Script:CommonPrograms | Out-Null
+function Get-Msys2OptLauncherPath {
+    return (Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd')
+}
 
-    $targetPath = Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd'
-    $iconPath = $null
-    foreach ($iconName in $Script:InstallStrategy.Msys2IconCandidates) {
+function Get-Msys2RealLauncherPath {
+    return (Join-Path $Script:Msys2Root 'msys2_shell.cmd')
+}
+
+function Assert-Msys2LauncherForIntegration {
+    $optLauncher = Get-Msys2OptLauncherPath
+    $realLauncher = Get-Msys2RealLauncherPath
+
+    for ($i = 0; $i -lt 20; $i++) {
+        if (Test-Path -LiteralPath $optLauncher) {
+            return $optLauncher
+        }
+        Start-Sleep -Milliseconds 100
+    }
+
+    if (Test-Path -LiteralPath $realLauncher) {
+        Write-InstallerEvent -Type warning -Phase 'shortcut' -Percent -1 -Message "MSYS2 launcher exists at $realLauncher, but $optLauncher is not visible yet. Writing the C:\opt launcher path anyway."
+        return $optLauncher
+    }
+
+    Stop-WithMessage "Missing launcher: $optLauncher. Real path also missing: $realLauncher."
+}
+
+function Get-Msys2IntegrationIconPath {
+    param([string[]]$IconCandidates = $Script:InstallStrategy.Msys2IconCandidates)
+
+    foreach ($iconName in $IconCandidates) {
         $candidate = Join-Path $Script:Msys2OptRoot $iconName
         if (Test-Path -LiteralPath $candidate) {
-            $iconPath = $candidate
-            break
+            return $candidate
         }
     }
-    if (-not (Test-Path -LiteralPath $targetPath)) {
-        Stop-WithMessage "Missing launcher: $targetPath."
+
+    foreach ($iconName in $IconCandidates) {
+        $candidate = Join-Path $Script:Msys2Root $iconName
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
     }
 
+    return $null
+}
+
+function Get-EnvironmentProfileDefinition {
+    param([string]$Name)
+
+    $normalized = @(Resolve-EnvironmentProfileNames @($Name))[0]
+    return $Script:EnvironmentProfileFeatures[$normalized]
+}
+
+function Get-EnvironmentProfileShortcutPath {
+    param([string]$Name)
+
+    $definition = Get-EnvironmentProfileDefinition -Name $Name
+    return (Join-Path $Script:CommonPrograms $definition.ShortcutName)
+}
+
+function New-ZshShortcutForEnvironment {
+    param(
+        [string]$Environment,
+        [string]$ShortcutPath,
+        [string]$Description,
+        [string[]]$IconCandidates
+    )
+
+    New-Item -ItemType Directory -Force -Path $Script:CommonPrograms | Out-Null
+
+    $targetPath = Assert-Msys2LauncherForIntegration
+    $iconPath = Get-Msys2IntegrationIconPath -IconCandidates $IconCandidates
+
     $wsh = New-Object -ComObject WScript.Shell
-    $shortcut = $wsh.CreateShortcut($Script:ShortcutPath)
+    $shortcut = $wsh.CreateShortcut($ShortcutPath)
     $shortcut.TargetPath = $targetPath
-    $shortcut.Arguments = "-defterm -here -no-start -use-full-path -$Script:Msys2Environment -shell zsh"
+    $shortcut.Arguments = "-defterm -here -no-start -use-full-path -$Environment -shell zsh"
     $shortcut.WorkingDirectory = '%USERPROFILE%'
     if ($iconPath) {
         $shortcut.IconLocation = "$iconPath,0"
     }
-    $shortcut.Description = "MSYS2 $Script:Msys2Environment zsh prompt"
+    $shortcut.Description = $Description
     $shortcut.Save()
 
-    Write-InstallerEvent -Type log -Phase 'shortcut' -Percent -1 -Message "Created $Script:ShortcutPath."
+    Write-InstallerEvent -Type log -Phase 'shortcut' -Percent -1 -Message "Created $ShortcutPath."
+}
+
+function New-ZshShortcut {
+    New-ZshShortcutForEnvironment `
+        -Environment $Script:Msys2Environment `
+        -ShortcutPath $Script:ShortcutPath `
+        -Description (Format-MuiString -Name 'ShortcutDefaultDescriptionFormat' -Arguments $Script:Msys2Environment) `
+        -IconCandidates $Script:InstallStrategy.Msys2IconCandidates
+}
+
+function New-EnvironmentProfileShortcut {
+    param([string]$Name)
+
+    $normalized = @(Resolve-EnvironmentProfileNames @($Name))[0]
+    $definition = Get-EnvironmentProfileDefinition -Name $normalized
+    New-ZshShortcutForEnvironment `
+        -Environment $definition.ShellArg `
+        -ShortcutPath (Get-EnvironmentProfileShortcutPath -Name $normalized) `
+        -Description (Format-MuiString -Name 'ShortcutEnvironmentDescriptionFormat' -Arguments $definition.DisplayName) `
+        -IconCandidates $definition.IconCandidates
+    $Script:EnvironmentProfileSelectionOverrides[$normalized] = $true
+}
+
+function Remove-EnvironmentProfileShortcut {
+    param([string]$Name)
+
+    $normalized = @(Resolve-EnvironmentProfileNames @($Name))[0]
+    $shortcutPath = Get-EnvironmentProfileShortcutPath -Name $normalized
+    if (Test-Path -LiteralPath $shortcutPath) {
+        Remove-Item -LiteralPath $shortcutPath -Force
+        Write-InstallerEvent -Type log -Phase 'shortcut' -Percent -1 -Message "Removed $shortcutPath."
+    }
+    $Script:EnvironmentProfileSelectionOverrides[$normalized] = $false
+}
+
+function New-EnvironmentProfileShortcuts {
+    param([string[]]$Names)
+
+    foreach ($name in @(Resolve-EnvironmentProfileNames $Names)) {
+        New-EnvironmentProfileShortcut -Name $name
+    }
+}
+
+function Remove-EnvironmentProfileShortcuts {
+    param([string[]]$Names)
+
+    foreach ($name in @(Resolve-EnvironmentProfileNames $Names)) {
+        Remove-EnvironmentProfileShortcut -Name $name
+    }
+}
+
+function Repair-SelectedEnvironmentProfileShortcuts {
+    foreach ($name in @(Get-SelectedEnvironmentProfileNames)) {
+        New-EnvironmentProfileShortcut -Name $name
+    }
 }
 
 function Remove-ZshShortcut {
@@ -1029,16 +1940,20 @@ function Remove-ZshShortcut {
         Remove-Item -LiteralPath $Script:ShortcutPath -Force
         Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:ShortcutPath."
     }
+    foreach ($name in $Script:EnvironmentProfileFeatureOrder) {
+        $shortcutPath = Get-EnvironmentProfileShortcutPath -Name $name
+        if (Test-Path -LiteralPath $shortcutPath) {
+            Remove-Item -LiteralPath $shortcutPath -Force
+            Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $shortcutPath."
+        }
+    }
 }
 
 function New-ZshShim {
     Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
     Set-MachineDataDirectoryAcl -Path $Script:ShimRoot
 
-    $launcher = Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd'
-    if (-not (Test-Path -LiteralPath $launcher)) {
-        Stop-WithMessage "Missing launcher: $launcher."
-    }
+    $launcher = Assert-Msys2LauncherForIntegration
 
     $content = @(
         '@echo off',
@@ -1084,6 +1999,121 @@ function Test-ZshShimConfigured {
     }
 
     return (Test-PathListContains -Entries @(Split-PathList (Get-MachinePathValue)) -Entry $Script:ShimRoot)
+}
+
+function Get-ZshOpenHereCommand {
+    param([string]$ExplorerPathToken)
+
+    $launcher = Assert-Msys2LauncherForIntegration
+    return ('"{0}" -defterm -no-start -use-full-path -{1} -shell zsh -where "{2}"' -f $launcher, $Script:Msys2Environment, $ExplorerPathToken)
+}
+
+function Get-IntegrationIconRegistryValue {
+    $icon = Get-Msys2IntegrationIconPath
+    if (-not $icon) {
+        $icon = Assert-Msys2LauncherForIntegration
+    }
+    return "$icon,0"
+}
+
+function Set-ExplorerContextMenuEntry {
+    param(
+        [string]$RelativeKey,
+        [string]$PathToken
+    )
+
+    $key = Join-Path $Script:RegistryClassesRoot $RelativeKey
+    $commandKey = Join-Path $key 'command'
+    New-Item -Path $commandKey -Force | Out-Null
+    Set-Item -Path $key -Value (Get-MuiString -Name 'ShellExplorerOpenHereVerb')
+    Set-ItemProperty -Path $key -Name 'MUIVerb' -Value (Get-MuiString -Name 'ShellExplorerOpenHereVerb')
+    Set-ItemProperty -Path $key -Name 'Icon' -Value (Get-IntegrationIconRegistryValue)
+    Set-Item -Path $commandKey -Value (Get-ZshOpenHereCommand -ExplorerPathToken $PathToken)
+}
+
+function New-ExplorerContextMenu {
+    Set-ExplorerContextMenuEntry -RelativeKey "Directory\Background\shell\$Script:ExplorerContextMenuKeyName" -PathToken '%V'
+    Set-ExplorerContextMenuEntry -RelativeKey "Directory\shell\$Script:ExplorerContextMenuKeyName" -PathToken '%1'
+    Set-ExplorerContextMenuEntry -RelativeKey "Drive\shell\$Script:ExplorerContextMenuKeyName" -PathToken '%1'
+    Write-InstallerEvent -Type log -Phase 'explorer' -Percent -1 -Message 'Created Explorer context menu entries for Zsh Prompt.'
+}
+
+function Remove-RegistryClassesKey {
+    param([string]$RelativeKey)
+
+    if ($RelativeKey -notmatch [regex]::Escape($Script:ExplorerContextMenuKeyName) -and
+        $RelativeKey -notmatch [regex]::Escape($Script:ShAssociationKeyName)) {
+        Stop-WithMessage "Refusing to remove unexpected registry key: $RelativeKey."
+    }
+
+    $key = Join-Path $Script:RegistryClassesRoot $RelativeKey
+    if (Test-Path -LiteralPath $key) {
+        Remove-Item -LiteralPath $key -Recurse -Force
+        Write-InstallerEvent -Type log -Phase 'registry' -Percent -1 -Message "Removed registry key $key."
+    }
+}
+
+function Remove-ExplorerContextMenu {
+    Remove-RegistryClassesKey -RelativeKey "Directory\Background\shell\$Script:ExplorerContextMenuKeyName"
+    Remove-RegistryClassesKey -RelativeKey "Directory\shell\$Script:ExplorerContextMenuKeyName"
+    Remove-RegistryClassesKey -RelativeKey "Drive\shell\$Script:ExplorerContextMenuKeyName"
+}
+
+function Test-ExplorerContextMenuConfigured {
+    $key = Join-Path $Script:RegistryClassesRoot "Directory\Background\shell\$Script:ExplorerContextMenuKeyName"
+    return (Test-Path -LiteralPath $key)
+}
+
+function New-RunShWithZshWrapper {
+    Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
+    Set-MachineDataDirectoryAcl -Path $Script:ShimRoot
+
+    $content = @(
+        '@echo off',
+        'setlocal',
+        ('set "MSYS2_ROOT={0}"' -f $Script:Msys2OptRoot),
+        'if "%~1"=="" (',
+        '  echo Usage: run-sh-with-zsh.cmd script.sh [arguments...] 1>&2',
+        '  exit /b 2',
+        ')',
+        'if not exist "%MSYS2_ROOT%\msys2_shell.cmd" (',
+        '  echo Missing MSYS2 launcher: "%MSYS2_ROOT%\msys2_shell.cmd" 1>&2',
+        '  exit /b 1',
+        ')',
+        'set "SCRIPT_PATH=%~1"',
+        'shift /1',
+        ('call "%MSYS2_ROOT%\msys2_shell.cmd" -defterm -no-start -use-full-path -{0} -shell zsh "%SCRIPT_PATH%" %*' -f $Script:Msys2Environment),
+        'exit /b %ERRORLEVEL%',
+        ''
+    )
+
+    [System.IO.File]::WriteAllLines($Script:RunShWithZshPath, $content, $Script:Utf8NoBom)
+}
+
+function New-ShAssociation {
+    New-RunShWithZshWrapper
+    $key = Join-Path $Script:RegistryClassesRoot "SystemFileAssociations\.sh\shell\$Script:ShAssociationKeyName"
+    $commandKey = Join-Path $key 'command'
+    New-Item -Path $commandKey -Force | Out-Null
+    Set-Item -Path $key -Value (Get-MuiString -Name 'ShellShRunWithZshVerb')
+    Set-ItemProperty -Path $key -Name 'MUIVerb' -Value (Get-MuiString -Name 'ShellShRunWithZshVerb')
+    Set-ItemProperty -Path $key -Name 'Icon' -Value (Get-IntegrationIconRegistryValue)
+    Set-Item -Path $commandKey -Value ('"{0}" "%1"' -f $Script:RunShWithZshPath)
+    Write-InstallerEvent -Type log -Phase 'association' -Percent -1 -Message 'Created .sh Run with Zsh association.'
+}
+
+function Remove-ShAssociation {
+    Remove-RegistryClassesKey -RelativeKey "SystemFileAssociations\.sh\shell\$Script:ShAssociationKeyName"
+    if (Test-Path -LiteralPath $Script:RunShWithZshPath) {
+        Assert-SafeProductDataPath $Script:RunShWithZshPath
+        Remove-Item -LiteralPath $Script:RunShWithZshPath -Force
+        Write-InstallerEvent -Type log -Phase 'association' -Percent -1 -Message "Removed $Script:RunShWithZshPath."
+    }
+}
+
+function Test-ShAssociationConfigured {
+    $key = Join-Path $Script:RegistryClassesRoot "SystemFileAssociations\.sh\shell\$Script:ShAssociationKeyName"
+    return ((Test-Path -LiteralPath $key) -and (Test-Path -LiteralPath $Script:RunShWithZshPath))
 }
 
 function Assert-SafeWindowsTerminalFragmentPath {
@@ -1151,48 +2181,79 @@ function New-NameBasedGuidV5 {
 }
 
 function Get-WindowsTerminalProfileGuid {
+    param([string]$ProfileName = $Script:WindowsTerminalProfileName)
+
     $appNamespace = New-NameBasedGuidV5 -Namespace $Script:WindowsTerminalFragmentNamespaceGuid -Name 'WindowsZshInstaller'
-    $profileGuid = New-NameBasedGuidV5 -Namespace $appNamespace -Name $Script:WindowsTerminalProfileName
+    $profileGuid = New-NameBasedGuidV5 -Namespace $appNamespace -Name $ProfileName
     return "{0}" -f $profileGuid.ToString('B')
 }
 
 function Get-WindowsTerminalCommandLine {
-    $launcher = Join-Path $Script:Msys2OptRoot 'msys2_shell.cmd'
-    return "$launcher -defterm -here -no-start -use-full-path -$Script:Msys2Environment -shell zsh"
+    param([string]$Environment = $Script:Msys2Environment)
+
+    $launcher = Get-Msys2OptLauncherPath
+    return "$launcher -defterm -here -no-start -use-full-path -$Environment -shell zsh"
 }
 
 function Get-WindowsTerminalIconPath {
-    foreach ($iconName in $Script:InstallStrategy.Msys2IconCandidates) {
-        $candidate = Join-Path $Script:Msys2OptRoot $iconName
-        if (Test-Path -LiteralPath $candidate) {
-            return $candidate
-        }
+    return Get-Msys2IntegrationIconPath
+}
+
+function Copy-WindowsTerminalFragmentIcon {
+    $sourceIconPath = Get-WindowsTerminalIconPath
+    if (-not $sourceIconPath) {
+        return $null
     }
-    return $null
+
+    Assert-SafeWindowsTerminalFragmentPath $Script:WindowsTerminalFragmentIconPath
+    Copy-Item -LiteralPath $sourceIconPath -Destination $Script:WindowsTerminalFragmentIconPath -Force
+    return 'msys2.ico'
 }
 
 function New-WindowsTerminalProfileFragment {
-    New-Item -ItemType Directory -Force -Path $Script:WindowsTerminalFragmentRoot | Out-Null
+    Assert-Msys2LauncherForIntegration | Out-Null
+    Set-WindowsTerminalFragmentDirectoryAcl -Path $Script:WindowsTerminalFragmentRoot
 
-    $profile = [ordered]@{
-        guid = Get-WindowsTerminalProfileGuid
-        name = $Script:WindowsTerminalProfileName
-        commandline = Get-WindowsTerminalCommandLine
-        startingDirectory = '%USERPROFILE%'
-        hidden = $false
-        suppressApplicationTitle = $false
+    $iconPath = Copy-WindowsTerminalFragmentIcon
+    $profiles = [System.Collections.ArrayList]::new()
+
+    $profileSpecs = [System.Collections.ArrayList]::new()
+    [void]$profileSpecs.Add([pscustomobject]@{
+        Name = $Script:WindowsTerminalProfileName
+        Environment = $Script:Msys2Environment
+    })
+    foreach ($name in @(Get-SelectedEnvironmentProfileNames)) {
+        $definition = Get-EnvironmentProfileDefinition -Name $name
+        [void]$profileSpecs.Add([pscustomobject]@{
+            Name = $definition.ProfileName
+            Environment = $definition.ShellArg
+        })
     }
 
-    $iconPath = Get-WindowsTerminalIconPath
-    if ($iconPath) {
-        $profile['icon'] = $iconPath
+    foreach ($spec in @($profileSpecs.ToArray())) {
+        $profile = [ordered]@{
+            guid = Get-WindowsTerminalProfileGuid -ProfileName $spec.Name
+            name = $spec.Name
+            commandline = Get-WindowsTerminalCommandLine -Environment $spec.Environment
+            startingDirectory = '%USERPROFILE%'
+            hidden = $false
+            suppressApplicationTitle = $false
+        }
+        if ($iconPath) {
+            $profile['icon'] = $iconPath
+        }
+        [void]$profiles.Add($profile)
     }
 
     $fragment = [ordered]@{
-        profiles = @($profile)
+        profiles = @($profiles.ToArray())
     }
 
     $json = ($fragment | ConvertTo-Json -Depth 6)
+    if (Test-Path -LiteralPath $Script:WindowsTerminalFragmentPath) {
+        Assert-SafeWindowsTerminalFragmentPath $Script:WindowsTerminalFragmentPath
+        Remove-Item -LiteralPath $Script:WindowsTerminalFragmentPath -Force
+    }
     [System.IO.File]::WriteAllText($Script:WindowsTerminalFragmentPath, ($json + [Environment]::NewLine), $Script:Utf8NoBom)
     Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message "Created Windows Terminal fragment $Script:WindowsTerminalFragmentPath."
 }
@@ -1202,6 +2263,11 @@ function Remove-WindowsTerminalProfileFragment {
         Assert-SafeWindowsTerminalFragmentPath $Script:WindowsTerminalFragmentPath
         Remove-Item -LiteralPath $Script:WindowsTerminalFragmentPath -Force
         Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message "Removed Windows Terminal fragment $Script:WindowsTerminalFragmentPath."
+    }
+    if (Test-Path -LiteralPath $Script:WindowsTerminalFragmentIconPath) {
+        Assert-SafeWindowsTerminalFragmentPath $Script:WindowsTerminalFragmentIconPath
+        Remove-Item -LiteralPath $Script:WindowsTerminalFragmentIconPath -Force
+        Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message "Removed Windows Terminal fragment icon $Script:WindowsTerminalFragmentIconPath."
     }
 
     if (Test-Path -LiteralPath $Script:WindowsTerminalFragmentRoot) {
@@ -1230,6 +2296,346 @@ function Get-InstallState {
     }
 }
 
+function Get-MsiSessionState {
+    if (-not (Test-Path -LiteralPath $Script:MsiSessionStatePath)) {
+        return $null
+    }
+
+    try {
+        return (Get-Content -LiteralPath $Script:MsiSessionStatePath -Raw | ConvertFrom-Json)
+    } catch {
+        Write-InstallerEvent -Type warning -Phase 'state' -Percent -1 -Message "Could not read MSI session state: $Script:MsiSessionStatePath."
+        return $null
+    }
+}
+
+function Write-MsiSessionState {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('fresh', 'adopt')]
+        [string]$Mode,
+        [string]$Reason
+    )
+
+    if (-not $MsiManaged) {
+        return
+    }
+
+    Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
+    $state = [ordered]@{
+        schemaVersion = 1
+        mode = $Mode
+        reason = $Reason
+        installerVersion = $Script:InstallerVersion
+        msys2Root = $Script:Msys2Root
+        updatedAt = [DateTimeOffset]::Now.ToString('o')
+    }
+
+    [System.IO.File]::WriteAllText($Script:MsiSessionStatePath, (($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine), $Script:Utf8NoBom)
+    Write-InstallerEvent -Type log -Phase 'state' -Percent -1 -Message "Recorded MSI session mode '$Mode' at $Script:MsiSessionStatePath."
+}
+
+function Clear-MsiSessionState {
+    if (Test-Path -LiteralPath $Script:MsiSessionStatePath) {
+        Assert-SafeProductDataPath $Script:MsiSessionStatePath
+        Remove-Item -LiteralPath $Script:MsiSessionStatePath -Force
+        Write-InstallerEvent -Type log -Phase 'state' -Percent -1 -Message "Removed stale MSI session state $Script:MsiSessionStatePath."
+    }
+}
+
+function Test-MsiSessionMode {
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('fresh', 'adopt')]
+        [string]$Mode
+    )
+
+    if (-not $MsiManaged) {
+        return $false
+    }
+
+    $state = Get-MsiSessionState
+    if (-not $state -or -not $state.PSObject.Properties['mode']) {
+        return $false
+    }
+
+    return ([string]$state.mode -eq $Mode)
+}
+
+function Test-MsiSessionAdopted {
+    return (Test-MsiSessionMode -Mode 'adopt')
+}
+
+function Get-MsiRegistrationEntries {
+    $entries = [System.Collections.ArrayList]::new()
+
+    foreach ($root in $Script:MsiUninstallRegistryRoots) {
+        if (-not (Test-Path -LiteralPath $root)) {
+            continue
+        }
+
+        $children = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)
+        foreach ($child in $children) {
+            try {
+                $item = Get-ItemProperty -LiteralPath $child.PSPath -ErrorAction Stop
+            } catch {
+                continue
+            }
+
+            $displayNameProperty = $item.PSObject.Properties['DisplayName']
+            $displayName = if ($displayNameProperty) { [string]$displayNameProperty.Value } else { $null }
+            if ($displayName -ne $Script:ProductName) {
+                continue
+            }
+
+            $displayVersionProperty = $item.PSObject.Properties['DisplayVersion']
+            $publisherProperty = $item.PSObject.Properties['Publisher']
+            $installLocationProperty = $item.PSObject.Properties['InstallLocation']
+            $uninstallStringProperty = $item.PSObject.Properties['UninstallString']
+            $windowsInstallerProperty = $item.PSObject.Properties['WindowsInstaller']
+
+            $displayVersion = if ($displayVersionProperty) { [string]$displayVersionProperty.Value } else { $null }
+            $publisher = if ($publisherProperty) { [string]$publisherProperty.Value } else { $null }
+            $installLocation = if ($installLocationProperty) { [string]$installLocationProperty.Value } else { $null }
+            $uninstallString = if ($uninstallStringProperty) { [string]$uninstallStringProperty.Value } else { $null }
+
+            $isWindowsInstaller = $false
+            if ($windowsInstallerProperty -and [int]$windowsInstallerProperty.Value -eq 1) {
+                $isWindowsInstaller = $true
+            }
+            if ($uninstallString -match '(?i)msiexec(\.exe)?') {
+                $isWindowsInstaller = $true
+            }
+
+            if (-not $isWindowsInstaller) {
+                continue
+            }
+
+            [void]$entries.Add([pscustomobject]@{
+                ProductCode = $child.PSChildName
+                DisplayName = $displayName
+                DisplayVersion = $displayVersion
+                Publisher = $publisher
+                InstallLocation = $installLocation
+                UninstallString = $uninstallString
+                RegistryPath = $child.Name
+            })
+        }
+    }
+
+    return $entries.ToArray()
+}
+
+function Get-MsiOwnershipStatus {
+    $entries = @(Get-MsiRegistrationEntries)
+    return [pscustomobject]@{
+        IsRegistered = ($entries.Count -gt 0)
+        RegistrationCount = $entries.Count
+        Entries = $entries
+    }
+}
+
+function Assert-MsiSharedIdentityCompatible {
+    param([string]$RequestedAction)
+
+    $status = Get-MsiOwnershipStatus
+    if ($status.RegistrationCount -gt 1) {
+        $productCodes = @($status.Entries | ForEach-Object { $_.ProductCode }) -join ', '
+        if ($MsiManaged) {
+            Write-InstallerEvent -Type warning -Phase $RequestedAction -Percent -1 -Message "Multiple existing MSI registrations for $Script:ProductName were found while preparing '$RequestedAction': $productCodes. Continuing because this action is running inside an MSI transaction."
+        } else {
+            Stop-WithMessage "Multiple MSI registrations for $Script:ProductName were found while preparing '$RequestedAction': $productCodes. Repair the duplicate Windows Installer registrations before using the script maintenance entry points."
+        }
+    }
+
+    $state = Get-InstallState
+    if ($state) {
+        if ($state.PSObject.Properties['productName'] -and $state.productName -and [string]$state.productName -ne $Script:ProductName) {
+            Stop-WithMessage "Existing install state belongs to a different product: $($state.productName). Refusing '$RequestedAction'."
+        }
+
+        if ($state.PSObject.Properties['msys2Root'] -and $state.msys2Root) {
+            $stateRoot = Normalize-PathText ([string]$state.msys2Root)
+            $expectedRoot = Normalize-PathText $Script:Msys2Root
+            if ($stateRoot -and $expectedRoot -and $stateRoot -ne $expectedRoot) {
+                Stop-WithMessage "Existing install state points to $($state.msys2Root), but this script expects $Script:Msys2Root. Refusing '$RequestedAction' to avoid cross-root maintenance."
+            }
+        }
+    }
+
+    if ($status.IsRegistered) {
+        $version = $status.Entries[0].DisplayVersion
+        if (-not $version) {
+            $version = $status.Entries[0].ProductCode
+        }
+        Write-InstallerEvent -Type log -Phase $RequestedAction -Percent -1 -Message "$Script:ProductName is MSI-registered ($version). The script is allowed to maintain the shared product state."
+    }
+}
+
+function Get-LocalMsiPackagePath {
+    $exactName = "WindowsZshInstaller-$Script:InstallerVersion.msi"
+    $candidateRoots = @(
+        $Script:ScriptRoot,
+        (Join-Path $Script:ScriptRoot 'out')
+    )
+
+    $parent = Split-Path -Parent $Script:ScriptRoot
+    if ($parent) {
+        $candidateRoots += (Join-Path $parent 'out')
+    }
+
+    foreach ($root in @($candidateRoots | Select-Object -Unique)) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) {
+            continue
+        }
+
+        $exactPath = Join-Path $root $exactName
+        if (Test-Path -LiteralPath $exactPath) {
+            return (Get-Item -LiteralPath $exactPath).FullName
+        }
+    }
+
+    foreach ($root in @($candidateRoots | Select-Object -Unique)) {
+        if (-not $root -or -not (Test-Path -LiteralPath $root)) {
+            continue
+        }
+
+        $candidate = Get-ChildItem -LiteralPath $root -Filter 'WindowsZshInstaller-*.msi' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($candidate) {
+            return $candidate.FullName
+        }
+    }
+
+    return $null
+}
+
+function Get-MsiAddLocalFeatureValue {
+    $features = [System.Collections.ArrayList]::new()
+    [void]$features.Add('CoreFeature')
+
+    $hasWindowsIntegration = $false
+    if (Test-ZshShimConfigured) {
+        $hasWindowsIntegration = $true
+        [void]$features.Add('CmdShimFeature')
+    }
+    if (Test-WindowsTerminalProfileConfigured) {
+        $hasWindowsIntegration = $true
+        [void]$features.Add('WindowsTerminalFeature')
+    }
+    if (Test-ExplorerContextMenuConfigured) {
+        $hasWindowsIntegration = $true
+        [void]$features.Add('ExplorerContextMenuFeature')
+    }
+    if (Test-ShAssociationConfigured) {
+        $hasWindowsIntegration = $true
+        [void]$features.Add('ShAssociationFeature')
+    }
+    if ($hasWindowsIntegration) {
+        [void]$features.Add('WindowsIntegrationsFeature')
+    }
+
+    $selectedProfiles = @(Get-SelectedEnvironmentProfileNames)
+    if ($selectedProfiles.Count -gt 0) {
+        [void]$features.Add('EnvironmentProfilesFeature')
+        foreach ($profile in $selectedProfiles) {
+            switch ($profile) {
+                'msys' { [void]$features.Add('EnvMsysFeature') }
+                'mingw32' { [void]$features.Add('EnvMingw32Feature') }
+                'mingw64' { [void]$features.Add('EnvMingw64Feature') }
+                'clang64' { [void]$features.Add('EnvClang64Feature') }
+                'clangarm64' { [void]$features.Add('EnvClangArm64Feature') }
+            }
+        }
+    }
+
+    $selectedTools = @(Get-SelectedCommonToolNames)
+    if ($selectedTools.Count -gt 0) {
+        [void]$features.Add('CommonToolsFeature')
+        foreach ($tool in $selectedTools) {
+            switch ($tool) {
+                'git' { [void]$features.Add('CommonGitFeature') }
+                'openssh' { [void]$features.Add('CommonOpenSshFeature') }
+            }
+        }
+    }
+
+    return ((@($features.ToArray()) | Select-Object -Unique) -join ',')
+}
+
+function Sync-MsiRegistrationAfterScriptMaintenance {
+    param([string]$Reason)
+
+    if ($MsiManaged) {
+        return
+    }
+
+    $status = Get-MsiOwnershipStatus
+    if ($status.IsRegistered) {
+        $versions = @($status.Entries | ForEach-Object { $_.DisplayVersion } | Where-Object { $_ } | Select-Object -Unique)
+        $needsMsiRefresh = ($versions.Count -eq 0 -or ($versions -notcontains $Script:InstallerVersion))
+        if (-not $needsMsiRefresh) {
+            Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already registered with Windows Installer version $Script:InstallerVersion; leaving MSI registration in place after script $Reason."
+            return
+        }
+
+        $msiPathForRefresh = Get-LocalMsiPackagePath
+        if (-not $msiPathForRefresh) {
+            $versionText = if ($versions.Count -gt 0) { ($versions -join ', ') } else { 'unknown' }
+            Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already MSI-registered, but no local MSI package was found to refresh registration from version $versionText to $Script:InstallerVersion after script $Reason."
+            return
+        }
+
+        $addLocalForRefresh = Get-MsiAddLocalFeatureValue
+        $refreshArguments = @('/i', $msiPathForRefresh, '/qn', '/norestart', 'WZI_ADOPT_EXISTING=1')
+        if ($addLocalForRefresh) {
+            $refreshArguments += "ADDLOCAL=$addLocalForRefresh"
+        }
+
+        Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message "Refreshing Windows Installer registration using $msiPathForRefresh in adopt/register-existing mode."
+        Invoke-LoggedProcess -FilePath 'msiexec.exe' -Arguments $refreshArguments -Phase 'msi'
+        return
+    }
+
+    $msiPath = Get-LocalMsiPackagePath
+    if (-not $msiPath) {
+        Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "No local WindowsZshInstaller MSI package was found near $Script:ScriptRoot. Script $Reason completed, but Windows Apps & Features registration could not be created."
+        return
+    }
+
+    $addLocal = Get-MsiAddLocalFeatureValue
+    $arguments = @('/i', $msiPath, '/qn', '/norestart', 'WZI_ADOPT_EXISTING=1')
+    if ($addLocal) {
+        $arguments += "ADDLOCAL=$addLocal"
+    }
+
+    Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message "Registering Windows Installer product using $msiPath in adopt/register-existing mode."
+    Invoke-LoggedProcess -FilePath 'msiexec.exe' -Arguments $arguments -Phase 'msi'
+}
+
+function Remove-MsiRegistrationAfterScriptClean {
+    if ($MsiManaged) {
+        return
+    }
+
+    $status = Get-MsiOwnershipStatus
+    if (-not $status.IsRegistered) {
+        Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message 'No Windows Installer product registration found to remove after script clean.'
+        return
+    }
+
+    foreach ($entry in @($status.Entries)) {
+        if ($entry.ProductCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
+            Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "Skipping MSI unregister for unexpected product code: $($entry.ProductCode)."
+            continue
+        }
+
+        Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message "Removing Windows Installer registration $($entry.ProductCode) after script clean."
+        Invoke-LoggedProcess -FilePath 'msiexec.exe' -Arguments @('/x', $entry.ProductCode, '/qn', '/norestart', 'WZI_SKIP_CLEAN=1') -Phase 'msi'
+    }
+}
+
 function Write-InstallState {
     Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
 
@@ -1239,10 +2645,13 @@ function Write-InstallState {
         $installedAt = [string]$existing.installedAt
     }
 
+    $msiRegistered = (Get-MsiOwnershipStatus).IsRegistered
     $state = [ordered]@{
         schemaVersion = 1
         productName = $Script:ProductName
         installedVersion = $Script:InstallerVersion
+        owner = if ($MsiManaged -or $msiRegistered) { 'msi' } else { 'script' }
+        managedByMsi = [bool]($MsiManaged -or $msiRegistered)
         installedAt = $installedAt
         updatedAt = [DateTimeOffset]::Now.ToString('o')
         msys2Release = $Script:Msys2Release
@@ -1252,6 +2661,9 @@ function Write-InstallState {
         optionalFeatures = [ordered]@{
             commandShim = Test-ZshShimConfigured
             windowsTerminalProfile = Test-WindowsTerminalProfileConfigured
+            explorerContextMenu = Test-ExplorerContextMenuConfigured
+            shAssociation = Test-ShAssociationConfigured
+            environmentProfiles = Get-EnvironmentProfileSelectionForState
             commonTools = Get-CommonToolSelectionForState
         }
     }
@@ -1266,89 +2678,90 @@ function Remove-InstallState {
         Remove-Item -LiteralPath $Script:InstallStatePath -Force
         Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:InstallStatePath."
     }
+    Clear-MsiSessionState
 }
 
-function Get-WindowsTerminalSettingsPaths {
-    $paths = @()
-    if ($env:LOCALAPPDATA) {
-        $paths += Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json'
-        $paths += Join-Path $env:LOCALAPPDATA 'Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json'
-        $paths += Join-Path $env:LOCALAPPDATA 'Microsoft\Windows Terminal\settings.json'
-    }
-    return $paths | Select-Object -Unique
-}
-
-function ConvertTo-JsonStringValue {
-    param([string]$Value)
-
-    $literal = $Value | ConvertTo-Json -Compress
-    if ($literal.Length -ge 2 -and $literal[0] -eq '"' -and $literal[$literal.Length - 1] -eq '"') {
-        return $literal.Substring(1, $literal.Length - 2)
-    }
-    return $literal
-}
-
-function Repair-CurrentUserWindowsTerminalProfiles {
-    $newCommandLine = Get-WindowsTerminalCommandLine
-    $newCommandLineJson = ConvertTo-JsonStringValue $newCommandLine
-    $changedCount = 0
-
-    foreach ($settingsPath in Get-WindowsTerminalSettingsPaths) {
-        if (-not (Test-Path -LiteralPath $settingsPath)) {
-            continue
-        }
-
-        try {
-            $raw = [System.IO.File]::ReadAllText($settingsPath)
-        } catch {
-            Write-InstallerEvent -Type warning -Phase 'user-repair' -Percent -1 -Message "Could not read Windows Terminal settings: $settingsPath."
-            continue
-        }
-
-        $changed = $false
-        $pattern = '("commandline"\s*:\s*")((?:\\.|[^"\\])*)(")'
-        $updated = [regex]::Replace($raw, $pattern, {
-            param($match)
-
-            $jsonValue = $match.Groups[2].Value
-            $normalized = $jsonValue -replace '\\\\', '\' -replace '\\/', '/'
-            if ($normalized -match '(?i)MSYS2[\\/]+msys2_shell\.cmd' -and
-                $normalized -match '(?i)(^|\s)-shell\s+zsh($|\s)' -and
-                $normalized -notmatch '(?i)(^|\s)-use-full-path($|\s)') {
-                Set-Variable -Name changed -Scope 1 -Value $true
-                return $match.Groups[1].Value + $newCommandLineJson + $match.Groups[3].Value
-            }
-
-            return $match.Value
-        })
-
-        if (-not $changed) {
-            Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "No stale Windows Terminal zsh profile found in $settingsPath."
-            continue
-        }
-
-        $backupPath = "$settingsPath.pre-windows-zsh-installer-$(Get-Date -Format 'yyyyMMddHHmmss').bak"
-        Copy-Item -LiteralPath $settingsPath -Destination $backupPath -Force
-        [System.IO.File]::WriteAllText($settingsPath, $updated, $Script:Utf8NoBom)
-        $changedCount++
-        Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "Migrated stale Windows Terminal zsh profile in $settingsPath. Backup: $backupPath."
-    }
-
-    Write-InstallerEvent -Type log -Phase 'user-repair' -Percent -1 -Message "Current-user Windows Terminal migration changed $changedCount settings file(s)."
-}
-
-function Install-Msys2 {
+function Assert-Msys2RootAbsent {
     if (Test-Path -LiteralPath $Script:Msys2Root) {
         Stop-WithMessage "$Script:Msys2Root already exists. Use restore to rebuild it."
     }
+}
+
+function Test-CompatibleExistingMsys2Root {
+    if (-not (Test-Path -LiteralPath $Script:Msys2Root)) {
+        return $false
+    }
+
+    $requiredPaths = @(
+        (Join-Path $Script:Msys2Root 'msys2_shell.cmd'),
+        (Join-Path $Script:Msys2Root 'usr\bin\bash.exe'),
+        (Join-Path $Script:Msys2Root 'usr\bin\zsh.exe')
+    )
+
+    foreach ($path in $requiredPaths) {
+        if (-not (Test-Path -LiteralPath $path)) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Assert-MsiCanAdoptExistingMsys2Root {
+    if (-not (Test-Path -LiteralPath $Script:Msys2Root)) {
+        return $false
+    }
+
+    if (Test-CompatibleExistingMsys2Root) {
+        return $true
+    }
+
+    Stop-WithMessage "An existing $Script:Msys2Root directory is present, but it does not look like a compatible MSYS2 root for $Script:ProductName to adopt. Remove it manually or run restore from the owning installer before installing the MSI."
+}
+
+function Get-Msys2ExtractedRoot {
+    return (Join-Path $Script:Msys2ExtractParent $Script:InstallStrategy.Msys2ExtractedDirectoryName)
+}
+
+function Get-LegacyMsys2ExtractedRoot {
+    return (Join-Path $Script:ProgramFilesFolders.Native $Script:InstallStrategy.Msys2ExtractedDirectoryName)
+}
+
+function Remove-StaleMsys2ExtractedRoot {
+    $extractedRoots = @((Get-Msys2ExtractedRoot), (Get-LegacyMsys2ExtractedRoot)) | Select-Object -Unique
+    foreach ($extractedRoot in $extractedRoots) {
+        if (-not (Test-Path -LiteralPath $extractedRoot)) {
+            continue
+        }
+
+        Assert-SafeMsys2ExtractedRoot -Path $extractedRoot
+        Assert-ManagedDeletionPathNotInUse -Path $extractedRoot -Description 'The temporary MSYS2 extraction root'
+        Remove-Item -LiteralPath $extractedRoot -Recurse -Force
+        Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed stale temporary MSYS2 extraction root $extractedRoot."
+    }
+}
+
+function Get-Msys2BashPath {
+    return (Join-Path $Script:Msys2Root 'usr\bin\bash.exe')
+}
+
+function Assert-Msys2BashAvailable {
+    $bash = Get-Msys2BashPath
+    if (-not (Test-Path -LiteralPath $bash)) {
+        Stop-WithMessage "MSYS2 bash was not found after installation: $bash."
+    }
+    return $bash
+}
+
+function Expand-Msys2Payload {
+    Assert-Msys2RootAbsent
+    Set-MachineDataDirectoryAcl -Path $Script:ProductDataRoot
+    New-Item -ItemType Directory -Force -Path $Script:Msys2ExtractParent | Out-Null
+    Remove-StaleMsys2ExtractedRoot
 
     $payload = Get-Msys2Payload
-    $extractParent = $Script:ProgramFilesFolders.Native
-    $extractedRoot = Join-Path $extractParent $Script:InstallStrategy.Msys2ExtractedDirectoryName
-
-    if (Test-Path -LiteralPath $extractedRoot) {
-        Stop-WithMessage "Refusing to extract over existing MSYS2 archive root: $extractedRoot."
-    }
+    $extractParent = $Script:Msys2ExtractParent
+    $extractedRoot = Get-Msys2ExtractedRoot
 
     Invoke-LoggedProcess -FilePath $payload -Arguments @('-y', "-o$extractParent") -Phase 'msys2'
 
@@ -1360,29 +2773,101 @@ function Install-Msys2 {
     Move-Item -LiteralPath $extractedRoot -Destination $Script:Msys2Root
     Write-InstallerEvent -Type log -Phase 'msys2' -Percent -1 -Message "Moved $extractedRoot to $Script:Msys2Root."
 
-    $bash = Join-Path $Script:Msys2Root 'usr\bin\bash.exe'
-    if (-not (Test-Path -LiteralPath $bash)) {
-        Stop-WithMessage "MSYS2 bash was not found after installation: $bash."
-    }
+    [void](Assert-Msys2BashAvailable)
+}
 
+function Initialize-Msys2RuntimeConfig {
+    [void](Assert-Msys2BashAvailable)
     Set-DbHomeWindows
     Set-UserRuntimeMounts
+    Set-Msys2InternalCommandShims
+}
+
+function Invoke-Msys2FirstRun {
+    if (Test-MsiSessionAdopted) {
+        Write-InstallerEvent -Type log -Phase 'msys2' -Percent -1 -Message 'Skipping MSYS2 first-time setup because this MSI session adopted an existing MSYS2 root.'
+        return
+    }
+
+    $bash = Assert-Msys2BashAvailable
     Invoke-LoggedProcess -FilePath $bash -Arguments @('--login', '-c', 'exit') -Phase 'msys2'
+}
+
+function Update-Msys2CorePackages {
+    if (Test-MsiSessionAdopted) {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping MSYS2 core package update because this MSI session adopted an existing MSYS2 root.'
+        return
+    }
+
+    $bash = Assert-Msys2BashAvailable
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -Syuu --noconfirm') -Phase 'packages'
+}
+
+function Update-Msys2Packages {
+    if (Test-MsiSessionAdopted) {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping MSYS2 package update because this MSI session adopted an existing MSYS2 root.'
+        return
+    }
+
+    $bash = Assert-Msys2BashAvailable
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -Syuu --noconfirm') -Phase 'packages'
+}
+
+function Install-ZshPackage {
+    if (Test-MsiSessionAdopted) {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping zsh package installation because this MSI session adopted an existing MSYS2 root.'
+        return
+    }
+
+    $bash = Assert-Msys2BashAvailable
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -S --needed --noconfirm zsh') -Phase 'packages'
+}
+
+function Clear-Msys2PackageCache {
+    if (Test-MsiSessionAdopted) {
+        Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping MSYS2 package cache cleanup because this MSI session adopted an existing MSYS2 root.'
+        return
+    }
+
+    $bash = Assert-Msys2BashAvailable
     Invoke-LoggedProcess -FilePath $bash -Arguments @('-lc', 'pacman -Scc --noconfirm') -Phase 'packages'
+}
+
+function Install-Msys2 {
+    Assert-Msys2RootAbsent
+    [void](Get-Msys2Payload)
+    Expand-Msys2Payload
+    Initialize-Msys2RuntimeConfig
+    Invoke-Msys2FirstRun
+    Update-Msys2CorePackages
+    Update-Msys2Packages
+    Install-ZshPackage
+    Clear-Msys2PackageCache
 }
 
 function Remove-Msys2 {
     Assert-SafeMsys2Root
 
     if (-not (Test-Path -LiteralPath $Script:Msys2Root)) {
+        Remove-StaleMsys2ExtractedRoot
         return
     }
 
-    Remove-Item -LiteralPath $Script:Msys2Root -Recurse -Force
-    Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:Msys2Root."
+    Assert-ManagedDeletionPathNotInUse -Path $Script:Msys2Root -Description 'The MSYS2 root'
+
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Remove-Item -LiteralPath $Script:Msys2Root -Recurse -Force
+            Write-InstallerEvent -Type log -Phase 'clean' -Percent -1 -Message "Removed $Script:Msys2Root."
+            Remove-StaleMsys2ExtractedRoot
+            return
+        } catch {
+            if ($attempt -eq 3) {
+                Stop-WithMessage "Failed to remove $Script:Msys2Root. Close all Zsh Prompt, MSYS2, pacman, bash, and zsh sessions, then run uninstall again. Last error: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds 1
+        }
+    }
 }
 
 function Assert-Msys2Installed {
@@ -1402,56 +2887,166 @@ function Assert-Msys2Installed {
     }
 }
 
+function Invoke-InstallPhase {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    switch ($Name) {
+        'prepare-opt' {
+            Invoke-Step -Phase 'opt' -Percent 10 -Message 'Preparing C:\opt compatibility layout.' -Block {
+                if ($MsiManaged) {
+                    Clear-MsiSessionState
+                    Write-MsiSessionState -Mode 'fresh' -Reason 'prepare-opt'
+                }
+                Ensure-OptLayout
+            }
+        }
+        'download-msys2' {
+            Invoke-Step -Phase 'download' -Percent 20 -Message 'Downloading MSYS2.' -Block {
+                if ($MsiManaged -and (Assert-MsiCanAdoptExistingMsys2Root)) {
+                    Write-MsiSessionState -Mode 'adopt' -Reason 'download-msys2'
+                    Write-InstallerEvent -Type log -Phase 'download' -Percent -1 -Message "Existing compatible MSYS2 root found at $Script:Msys2Root; MSI will adopt and repair it without downloading a new payload."
+                    return
+                }
+                Write-MsiSessionState -Mode 'fresh' -Reason 'download-msys2'
+                [void](Get-Msys2Payload)
+            }
+        }
+        'extract-msys2' {
+            Invoke-Step -Phase 'msys2' -Percent 30 -Message 'Extracting MSYS2.' -Block {
+                if (Test-MsiSessionAdopted) {
+                    Write-InstallerEvent -Type log -Phase 'msys2' -Percent -1 -Message "Skipping MSYS2 extraction because this MSI session is adopting $Script:Msys2Root."
+                    return
+                }
+                if ($MsiManaged -and (Assert-MsiCanAdoptExistingMsys2Root)) {
+                    Write-MsiSessionState -Mode 'adopt' -Reason 'extract-msys2'
+                    Write-InstallerEvent -Type log -Phase 'msys2' -Percent -1 -Message "Adopting existing compatible MSYS2 root at $Script:Msys2Root."
+                    return
+                }
+                Write-MsiSessionState -Mode 'fresh' -Reason 'extract-msys2'
+                Expand-Msys2Payload
+            }
+        }
+        'configure-msys2-runtime' {
+            Invoke-Step -Phase 'config' -Percent 42 -Message 'Configuring MSYS2 runtime paths.' -Block { Initialize-Msys2RuntimeConfig }
+        }
+        'first-run-msys2' {
+            Invoke-Step -Phase 'msys2' -Percent 50 -Message 'Running MSYS2 first-time setup.' -Block { Invoke-Msys2FirstRun }
+        }
+        'update-msys2-core' {
+            Invoke-Step -Phase 'packages' -Percent 58 -Message 'Updating MSYS2 core packages.' -Block { Update-Msys2CorePackages }
+        }
+        'update-msys2-packages' {
+            Invoke-Step -Phase 'packages' -Percent 66 -Message 'Updating MSYS2 packages.' -Block { Update-Msys2Packages }
+        }
+        'install-zsh' {
+            Invoke-Step -Phase 'packages' -Percent 74 -Message 'Installing zsh.' -Block { Install-ZshPackage }
+        }
+        'clean-package-cache' {
+            Invoke-Step -Phase 'packages' -Percent 82 -Message 'Cleaning MSYS2 package cache.' -Block { Clear-Msys2PackageCache }
+        }
+        'configure-zsh' {
+            Invoke-Step -Phase 'config' -Percent 86 -Message 'Configuring zsh defaults.' -Block { Set-GlobalZshDefaults }
+        }
+        'create-shortcut' {
+            Invoke-Step -Phase 'shortcut' -Percent 90 -Message 'Creating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }
+        }
+        'write-state' {
+            Invoke-Step -Phase 'state' -Percent 98 -Message 'Writing installed-version state.' -Block { Write-InstallState }
+        }
+        default {
+            Stop-WithMessage "Unknown install phase: $Name."
+        }
+    }
+}
+
 function Invoke-Install {
     Write-InstallerEvent -Type start -Phase 'install' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion install started."
+    Assert-MsiSharedIdentityCompatible -RequestedAction 'install'
     Restart-ElevatedIfNeeded
     Assert-CommonToolRequestIsConsistent
-    if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile -or @($RemoveCommonTool).Count -gt 0) {
+    Assert-EnvironmentProfileRequestIsConsistent
+    if ($RemoveCommandShim -or
+        $RemoveWindowsTerminalProfile -or
+        $RemoveExplorerContextMenu -or
+        $RemoveShAssociation -or
+        @($RemoveEnvironmentProfile).Count -gt 0 -or
+        @($RemoveCommonTool).Count -gt 0) {
         Stop-WithMessage 'install does not accept remove switches. Use modify after install.'
     }
 
-    Invoke-Step -Phase 'opt' -Percent 10 -Message 'Preparing C:\opt layout.' -Block { Ensure-OptLayout }
-    Invoke-Step -Phase 'msys2' -Percent 30 -Message 'Installing MSYS2.' -Block { Install-Msys2 }
+    foreach ($installPhase in @(
+        'prepare-opt',
+        'download-msys2',
+        'extract-msys2',
+        'configure-msys2-runtime',
+        'first-run-msys2',
+        'update-msys2-core',
+        'update-msys2-packages',
+        'install-zsh'
+    )) {
+        Invoke-InstallPhase -Name $installPhase
+    }
     if (@($AddCommonTool).Count -gt 0) {
-        Invoke-Step -Phase 'packages' -Percent 65 -Message 'Installing optional common Unix tools.' -Block { Install-CommonToolFeatures -Names $AddCommonTool }
+        Invoke-Step -Phase 'packages' -Percent 78 -Message 'Installing selected common Unix tools.' -Block { Install-CommonToolFeatures -Names $AddCommonTool }
     } else {
         Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'Skipping optional common Unix tools.'
     }
-    Invoke-Step -Phase 'config' -Percent 75 -Message 'Configuring MSYS2 and zsh.' -Block {
-        Set-DbHomeWindows
-        Set-UserRuntimeMounts
-        Set-GlobalZshDefaults
+    Invoke-InstallPhase -Name 'clean-package-cache'
+    Invoke-InstallPhase -Name 'configure-zsh'
+    Invoke-InstallPhase -Name 'create-shortcut'
+    if (@($AddEnvironmentProfile).Count -gt 0) {
+        Invoke-Step -Phase 'shortcut' -Percent 93 -Message 'Creating optional MSYS2 environment launch profiles.' -Block { New-EnvironmentProfileShortcuts -Names $AddEnvironmentProfile }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'shortcut' -Percent -1 -Message 'Skipping optional MSYS2 environment launch profiles.'
     }
-    Invoke-Step -Phase 'shortcut' -Percent 90 -Message 'Creating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }
     if ($AddCommandShim) {
         Invoke-Step -Phase 'path' -Percent 95 -Message 'Creating optional command-line zsh shim.' -Block { New-ZshShim }
     } else {
         Write-InstallerEvent -Type log -Phase 'path' -Percent -1 -Message 'Skipping optional command-line zsh shim.'
+    }
+    if ($AddExplorerContextMenu) {
+        Invoke-Step -Phase 'explorer' -Percent 96 -Message 'Creating optional Explorer context menu entries.' -Block { New-ExplorerContextMenu }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'explorer' -Percent -1 -Message 'Skipping optional Explorer context menu entries.'
+    }
+    if ($AddShAssociation) {
+        Invoke-Step -Phase 'association' -Percent 96 -Message 'Creating optional .sh Run with Zsh association.' -Block { New-ShAssociation }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'association' -Percent -1 -Message 'Skipping optional .sh Run with Zsh association.'
     }
     if ($AddWindowsTerminalProfile) {
         Invoke-Step -Phase 'windowsterminal' -Percent 97 -Message 'Creating optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
     } else {
         Write-InstallerEvent -Type log -Phase 'windowsterminal' -Percent -1 -Message 'Skipping optional Windows Terminal profile fragment.'
     }
-    Invoke-Step -Phase 'state' -Percent 98 -Message 'Writing installed-version state.' -Block { Write-InstallState }
+    Invoke-InstallPhase -Name 'write-state'
+    Invoke-Step -Phase 'msi' -Percent 99 -Message 'Synchronizing Windows Installer registration.' -Block { Sync-MsiRegistrationAfterScriptMaintenance -Reason 'install' }
     Write-InstallerEvent -Type complete -Phase 'install' -Percent 100 -Message 'Install completed.'
 }
 
 function Invoke-Clean {
     Write-InstallerEvent -Type start -Phase 'clean' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion clean started."
+    Assert-MsiSharedIdentityCompatible -RequestedAction 'clean'
     Restart-ElevatedIfNeeded
 
-    Invoke-Step -Phase 'shortcut' -Percent 15 -Message 'Removing All Users Zsh Prompt shortcut.' -Block { Remove-ZshShortcut }
-    Invoke-Step -Phase 'path' -Percent 25 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
-    Invoke-Step -Phase 'windowsterminal' -Percent 30 -Message 'Removing optional Windows Terminal profile fragment.' -Block { Remove-WindowsTerminalProfileFragment }
-    Invoke-Step -Phase 'msys2' -Percent 40 -Message 'Removing MSYS2 root.' -Block { Remove-Msys2 }
-    Invoke-Step -Phase 'state' -Percent 60 -Message 'Removing installed-version state.' -Block { Remove-InstallState }
+    Invoke-Step -Phase 'msys2' -Percent 15 -Message 'Removing MSYS2 root.' -Block { Remove-Msys2 }
+    Invoke-Step -Phase 'shortcut' -Percent 55 -Message 'Removing All Users Zsh Prompt shortcut.' -Block { Remove-ZshShortcut }
+    Invoke-Step -Phase 'path' -Percent 65 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
+    Invoke-Step -Phase 'explorer' -Percent 70 -Message 'Removing optional Explorer context menu entries.' -Block { Remove-ExplorerContextMenu }
+    Invoke-Step -Phase 'association' -Percent 72 -Message 'Removing optional .sh Run with Zsh association.' -Block { Remove-ShAssociation }
+    Invoke-Step -Phase 'windowsterminal' -Percent 75 -Message 'Removing optional Windows Terminal profile fragment.' -Block { Remove-WindowsTerminalProfileFragment }
+    Invoke-Step -Phase 'state' -Percent 85 -Message 'Removing installed-version state.' -Block { Remove-InstallState }
+    Invoke-Step -Phase 'msi' -Percent 95 -Message 'Removing Windows Installer registration.' -Block { Remove-MsiRegistrationAfterScriptClean }
     Write-InstallerEvent -Type log -Phase 'opt' -Percent -1 -Message 'Leaving C:\opt compatibility layout in place.'
     Write-InstallerEvent -Type complete -Phase 'clean' -Percent 100 -Message 'Clean completed.'
 }
 
 function Invoke-Repair {
     Write-InstallerEvent -Type start -Phase 'repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion repair started."
+    Assert-MsiSharedIdentityCompatible -RequestedAction 'repair'
     Restart-ElevatedIfNeeded
     if (Test-AnyOptionalFeatureSwitch) {
         Stop-WithMessage 'repair does not change optional feature selections. Use modify to add or remove optional features.'
@@ -1462,13 +3057,25 @@ function Invoke-Repair {
         Assert-Msys2Installed
         Set-DbHomeWindows
         Set-UserRuntimeMounts
+        Set-Msys2InternalCommandShims
         Set-GlobalZshDefaults
     }
     Invoke-Step -Phase 'shortcut' -Percent 75 -Message 'Recreating All Users Zsh Prompt shortcut.' -Block { New-ZshShortcut }
+    Invoke-Step -Phase 'shortcut' -Percent 82 -Message 'Repairing selected optional MSYS2 environment launch profiles.' -Block { Repair-SelectedEnvironmentProfileShortcuts }
     if (Test-ZshShimConfigured) {
         Invoke-Step -Phase 'path' -Percent 90 -Message 'Repairing existing optional command-line zsh shim.' -Block { New-ZshShim }
     } else {
         Write-InstallerEvent -Type log -Phase 'path' -Percent -1 -Message 'Optional command-line zsh shim is not configured; leaving it disabled.'
+    }
+    if (Test-ExplorerContextMenuConfigured) {
+        Invoke-Step -Phase 'explorer' -Percent 92 -Message 'Repairing existing optional Explorer context menu entries.' -Block { New-ExplorerContextMenu }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'explorer' -Percent -1 -Message 'Optional Explorer context menu is not configured; leaving it disabled.'
+    }
+    if (Test-ShAssociationConfigured) {
+        Invoke-Step -Phase 'association' -Percent 93 -Message 'Repairing existing optional .sh Run with Zsh association.' -Block { New-ShAssociation }
+    } else {
+        Write-InstallerEvent -Type log -Phase 'association' -Percent -1 -Message 'Optional .sh Run with Zsh association is not configured; leaving it disabled.'
     }
     if (Test-WindowsTerminalProfileConfigured) {
         Invoke-Step -Phase 'windowsterminal' -Percent 95 -Message 'Repairing existing optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
@@ -1482,22 +3089,31 @@ function Invoke-Repair {
         Write-InstallerEvent -Type log -Phase 'packages' -Percent -1 -Message 'No optional common Unix tools are selected; leaving them disabled.'
     }
     Invoke-Step -Phase 'state' -Percent 98 -Message 'Refreshing installed-version state.' -Block { Write-InstallState }
+    Invoke-Step -Phase 'msi' -Percent 99 -Message 'Synchronizing Windows Installer registration.' -Block { Sync-MsiRegistrationAfterScriptMaintenance -Reason 'repair' }
     Write-InstallerEvent -Type complete -Phase 'repair' -Percent 100 -Message 'Repair completed.'
 }
 
 function Invoke-Modify {
     Write-InstallerEvent -Type start -Phase 'modify' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion modify started."
+    Assert-MsiSharedIdentityCompatible -RequestedAction 'modify'
     Restart-ElevatedIfNeeded
 
     Assert-CommonToolRequestIsConsistent
+    Assert-EnvironmentProfileRequestIsConsistent
     if ($AddCommandShim -and $RemoveCommandShim) {
         Stop-WithMessage 'modify cannot use both -AddCommandShim and -RemoveCommandShim.'
     }
     if ($AddWindowsTerminalProfile -and $RemoveWindowsTerminalProfile) {
         Stop-WithMessage 'modify cannot use both -AddWindowsTerminalProfile and -RemoveWindowsTerminalProfile.'
     }
+    if ($AddExplorerContextMenu -and $RemoveExplorerContextMenu) {
+        Stop-WithMessage 'modify cannot use both -AddExplorerContextMenu and -RemoveExplorerContextMenu.'
+    }
+    if ($AddShAssociation -and $RemoveShAssociation) {
+        Stop-WithMessage 'modify cannot use both -AddShAssociation and -RemoveShAssociation.'
+    }
     if (-not (Test-AnyOptionalFeatureSwitch)) {
-        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim, -AddWindowsTerminalProfile, or -AddCommonTool.'
+        Stop-WithMessage 'modify requires an explicit option, such as -AddCommandShim, -AddWindowsTerminalProfile, -AddEnvironmentProfile, or -AddCommonTool.'
     }
 
     Invoke-Step -Phase 'config' -Percent 30 -Message 'Checking MSYS2 before modifying optional features.' -Block { Assert-Msys2Installed }
@@ -1508,31 +3124,42 @@ function Invoke-Modify {
     if (@($RemoveCommonTool).Count -gt 0) {
         Invoke-Step -Phase 'packages' -Percent 60 -Message 'Removing optional common Unix tools.' -Block { Remove-CommonToolFeatures -Names $RemoveCommonTool }
     }
+    if (@($AddEnvironmentProfile).Count -gt 0) {
+        Invoke-Step -Phase 'shortcut' -Percent 65 -Message 'Creating optional MSYS2 environment launch profiles.' -Block { New-EnvironmentProfileShortcuts -Names $AddEnvironmentProfile }
+    }
+    if (@($RemoveEnvironmentProfile).Count -gt 0) {
+        Invoke-Step -Phase 'shortcut' -Percent 65 -Message 'Removing optional MSYS2 environment launch profiles.' -Block { Remove-EnvironmentProfileShortcuts -Names $RemoveEnvironmentProfile }
+    }
     if ($AddCommandShim) {
         Invoke-Step -Phase 'path' -Percent 70 -Message 'Creating optional command-line zsh shim.' -Block { New-ZshShim }
     }
     if ($RemoveCommandShim) {
         Invoke-Step -Phase 'path' -Percent 70 -Message 'Removing optional command-line zsh shim.' -Block { Remove-ZshShim }
     }
+    if ($AddExplorerContextMenu) {
+        Invoke-Step -Phase 'explorer' -Percent 75 -Message 'Creating optional Explorer context menu entries.' -Block { New-ExplorerContextMenu }
+    }
+    if ($RemoveExplorerContextMenu) {
+        Invoke-Step -Phase 'explorer' -Percent 75 -Message 'Removing optional Explorer context menu entries.' -Block { Remove-ExplorerContextMenu }
+    }
+    if ($AddShAssociation) {
+        Invoke-Step -Phase 'association' -Percent 76 -Message 'Creating optional .sh Run with Zsh association.' -Block { New-ShAssociation }
+    }
+    if ($RemoveShAssociation) {
+        Invoke-Step -Phase 'association' -Percent 76 -Message 'Removing optional .sh Run with Zsh association.' -Block { Remove-ShAssociation }
+    }
     if ($AddWindowsTerminalProfile) {
         Invoke-Step -Phase 'windowsterminal' -Percent 80 -Message 'Creating optional Windows Terminal profile fragment.' -Block { New-WindowsTerminalProfileFragment }
     }
     if ($RemoveWindowsTerminalProfile) {
         Invoke-Step -Phase 'windowsterminal' -Percent 80 -Message 'Removing optional Windows Terminal profile fragment.' -Block { Remove-WindowsTerminalProfileFragment }
+    } elseif (Test-WindowsTerminalProfileConfigured -and (@($AddEnvironmentProfile).Count -gt 0 -or @($RemoveEnvironmentProfile).Count -gt 0)) {
+        Invoke-Step -Phase 'windowsterminal' -Percent 80 -Message 'Refreshing Windows Terminal profile fragment for selected environment profiles.' -Block { New-WindowsTerminalProfileFragment }
     }
     Invoke-Step -Phase 'state' -Percent 95 -Message 'Refreshing installed-version state.' -Block { Write-InstallState }
+    Invoke-Step -Phase 'msi' -Percent 98 -Message 'Synchronizing Windows Installer registration.' -Block { Sync-MsiRegistrationAfterScriptMaintenance -Reason 'modify' }
 
     Write-InstallerEvent -Type complete -Phase 'modify' -Percent 100 -Message 'Modify completed.'
-}
-
-function Invoke-UserRepair {
-    Write-InstallerEvent -Type start -Phase 'user-repair' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion user-repair started."
-    if (Test-AnyOptionalFeatureSwitch) {
-        Stop-WithMessage 'user-repair does not accept optional feature switches.'
-    }
-
-    Invoke-Step -Phase 'user-repair' -Percent 50 -Message 'Migrating current-user Windows Terminal settings if needed.' -Block { Repair-CurrentUserWindowsTerminalProfiles }
-    Write-InstallerEvent -Type complete -Phase 'user-repair' -Percent 100 -Message 'User repair completed.'
 }
 
 function Invoke-Status {
@@ -1549,14 +3176,24 @@ function Invoke-Status {
         }
     }
 
+    $msiOwnership = Get-MsiOwnershipStatus
     $items = [ordered]@{
         ProductName = $Script:ProductName
         InstallerVersion = $Script:InstallerVersion
         InstalledState = Get-InstallState
+        MsiManagedRequested = [bool]$MsiManaged
+        MsiOwnership = $msiOwnership
         AddCommandShimRequested = [bool]$AddCommandShim
         RemoveCommandShimRequested = [bool]$RemoveCommandShim
         AddWindowsTerminalProfileRequested = [bool]$AddWindowsTerminalProfile
         RemoveWindowsTerminalProfileRequested = [bool]$RemoveWindowsTerminalProfile
+        AddExplorerContextMenuRequested = [bool]$AddExplorerContextMenu
+        RemoveExplorerContextMenuRequested = [bool]$RemoveExplorerContextMenu
+        AddShAssociationRequested = [bool]$AddShAssociation
+        RemoveShAssociationRequested = [bool]$RemoveShAssociation
+        AddEnvironmentProfileRequested = @(Resolve-EnvironmentProfileNames $AddEnvironmentProfile)
+        RemoveEnvironmentProfileRequested = @(Resolve-EnvironmentProfileNames $RemoveEnvironmentProfile)
+        EnvironmentProfileFeatures = $Script:EnvironmentProfileFeatures
         AddCommonToolRequested = @(Resolve-CommonToolNames $AddCommonTool)
         RemoveCommonToolRequested = @(Resolve-CommonToolNames $RemoveCommonTool)
         CommonToolFeatures = $Script:CommonToolFeatures
@@ -1573,6 +3210,11 @@ function Invoke-Status {
         Msys2Root = $Script:Msys2Root
         Msys2RootExists = Test-Path -LiteralPath $Script:Msys2Root
         Msys2OptRoot = $Script:Msys2OptRoot
+        Msys2InternalShimRoot = $Script:Msys2InternalShimRoot
+        Msys2InternalCmdShimPath = Join-Path $Script:Msys2InternalShimRoot 'cmd.exe'
+        Msys2InternalCmdShimExists = Test-Path -LiteralPath (Join-Path $Script:Msys2InternalShimRoot 'cmd.exe')
+        Msys2InternalShimProfilePath = $Script:Msys2InternalShimProfilePath
+        Msys2InternalShimProfileExists = Test-Path -LiteralPath $Script:Msys2InternalShimProfilePath
         ShortcutPath = $Script:ShortcutPath
         ShortcutExists = Test-Path -LiteralPath $Script:ShortcutPath
         ZshShimPath = $Script:ZshShimPath
@@ -1582,6 +3224,9 @@ function Invoke-Status {
         WindowsTerminalFragmentExists = Test-WindowsTerminalProfileConfigured
         WindowsTerminalProfileGuid = Get-WindowsTerminalProfileGuid
         WindowsTerminalCommandLine = Get-WindowsTerminalCommandLine
+        ExplorerContextMenuConfigured = Test-ExplorerContextMenuConfigured
+        ShAssociationConfigured = Test-ShAssociationConfigured
+        RunShWithZshPath = $Script:RunShWithZshPath
         LogPath = $Script:LogPath
         ProgressPath = $Script:ProgressPath
     }
@@ -1594,6 +3239,22 @@ function Invoke-Status {
     Write-InstallerEvent -Type complete -Phase 'status' -Percent 100 -Message 'Status completed.'
 }
 
+function Invoke-PhaseAction {
+    if (-not $PhaseName) {
+        Stop-WithMessage 'phase requires -PhaseName.'
+    }
+
+    if (Test-AnyOptionalFeatureSwitch) {
+        Stop-WithMessage 'phase does not accept optional feature switches.'
+    }
+
+    Write-InstallerEvent -Type start -Phase $PhaseName -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion phase $PhaseName started."
+    Assert-MsiSharedIdentityCompatible -RequestedAction "phase $PhaseName"
+    Restart-ElevatedIfNeeded
+    Invoke-InstallPhase -Name $PhaseName
+    Write-InstallerEvent -Type complete -Phase $PhaseName -Percent 100 -Message "Phase $PhaseName completed."
+}
+
 try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Script:LogPath) | Out-Null
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Script:ProgressPath) | Out-Null
@@ -1603,9 +3264,16 @@ try {
         'clean' { Invoke-Clean }
         'restore' {
             Write-InstallerEvent -Type start -Phase 'restore' -Percent 0 -Message "$Script:ProductName $Script:InstallerVersion restore started."
+            Assert-MsiSharedIdentityCompatible -RequestedAction 'restore'
             Restart-ElevatedIfNeeded
             Assert-CommonToolRequestIsConsistent
-            if ($RemoveCommandShim -or $RemoveWindowsTerminalProfile -or @($RemoveCommonTool).Count -gt 0) {
+            Assert-EnvironmentProfileRequestIsConsistent
+            if ($RemoveCommandShim -or
+                $RemoveWindowsTerminalProfile -or
+                $RemoveExplorerContextMenu -or
+                $RemoveShAssociation -or
+                @($RemoveEnvironmentProfile).Count -gt 0 -or
+                @($RemoveCommonTool).Count -gt 0) {
                 Stop-WithMessage 'restore does not accept remove switches.'
             }
             Invoke-Clean
@@ -1615,7 +3283,7 @@ try {
         'repair' { Invoke-Repair }
         'modify' { Invoke-Modify }
         'status' { Invoke-Status }
-        'user-repair' { Invoke-UserRepair }
+        'phase' { Invoke-PhaseAction }
     }
 
     exit 0

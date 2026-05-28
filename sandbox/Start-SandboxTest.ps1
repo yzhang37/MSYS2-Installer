@@ -4,9 +4,16 @@ param(
     [int]$IdleTimeoutSeconds = 300,
     [int]$MaxSeconds = 900,
     [switch]$KeepLogs,
+    [switch]$KeepSandboxVisible,
     [switch]$CloseOnFailure,
     [switch]$CloseOnResult,
-    [switch]$WithWindowsTerminal
+    [switch]$WithWindowsTerminal,
+    [switch]$MsiLifecycle,
+    [switch]$MsiUiSmoke,
+    [switch]$LongRunning,
+    [switch]$SyncOnly,
+    [string]$OldMsiPath,
+    [string]$NewMsiPath
 )
 
 Set-StrictMode -Version 2.0
@@ -82,6 +89,19 @@ function Restore-NativeWindow {
     return $true
 }
 
+function Minimize-NativeWindow {
+    param([IntPtr]$Handle)
+
+    if ($Handle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    Add-SandboxWindowInteropType
+    [void][WindowsZshInstallerSandboxUser32]::ShowWindowAsync($Handle, 6)
+    Start-Sleep -Milliseconds 150
+    return $true
+}
+
 function Get-SandboxTopLevelWindows {
     param(
         [int]$ExpectedProcessId,
@@ -105,6 +125,36 @@ function Get-SandboxTopLevelWindows {
         $_.Current.ProcessId -eq $ExpectedProcessId -or
         ($IncludeTitleFallback -and $_.Current.Name -eq 'Windows Sandbox')
     })
+}
+
+function Minimize-SandboxWindowAfterStartup {
+    param([int]$TimeoutSeconds = 45)
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $session = Get-SandboxRemoteSession
+        if ($session) {
+            $session.Refresh()
+            if ($session.MainWindowHandle -ne 0) {
+                if (Minimize-NativeWindow -Handle ([IntPtr]$session.MainWindowHandle)) {
+                    Write-Monitor "Minimized Windows Sandbox window for process id $($session.Id)."
+                    return $true
+                }
+            }
+
+            foreach ($window in @(Get-SandboxTopLevelWindows -ExpectedProcessId $session.Id -IncludeTitleFallback)) {
+                if (Minimize-NativeWindow -Handle ([IntPtr]$window.Current.NativeWindowHandle)) {
+                    Write-Monitor "Minimized Windows Sandbox UI Automation window for process id $($session.Id)."
+                    return $true
+                }
+            }
+        }
+
+        Start-Sleep -Milliseconds 250
+    }
+
+    Write-Monitor "Windows Sandbox window was not available to minimize within $TimeoutSeconds seconds."
+    return $false
 }
 
 function Restore-SandboxWindowsForProcess {
@@ -272,19 +322,76 @@ function Assert-SafePath {
     }
 }
 
+function Get-CommonFilesRoot {
+    if ($env:USERPROFILE) {
+        return (Join-Path $env:USERPROFILE 'Projects\Common Files')
+    }
+    return $null
+}
+
+function Get-ExternalToolRoots {
+    $roots = [System.Collections.Generic.List[string]]::new()
+    $commonFiles = Get-CommonFilesRoot
+    if ($commonFiles -and (Test-Path -LiteralPath $commonFiles)) {
+        $roots.Add($commonFiles)
+    }
+
+    $legacyOutside = Join-Path $ProjectRoot 'outside'
+    if (Test-Path -LiteralPath $legacyOutside) {
+        $roots.Add($legacyOutside)
+    }
+
+    return $roots.ToArray()
+}
+
+function Write-PayloadManifest {
+    $manifestPath = Join-Path $PayloadDir 'payload-manifest.json'
+    $entries = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $PayloadDir -File -Recurse -Force | Sort-Object FullName)) {
+        $relative = $file.FullName.Substring($PayloadDir.Length).TrimStart('\')
+        $hash = Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256
+        $entries.Add([pscustomobject]@{
+            relativePath = $relative
+            length = $file.Length
+            lastWriteTimeUtc = $file.LastWriteTimeUtc.ToString('o')
+            sha256 = $hash.Hash
+        })
+    }
+
+    $manifest = [ordered]@{
+        generatedAt = [DateTimeOffset]::Now.ToString('o')
+        projectRoot = $ProjectRoot
+        newMsiPath = $NewMsiPath
+        oldMsiPath = $OldMsiPath
+        entries = $entries.ToArray()
+    }
+    $json = $manifest | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($manifestPath, $json, [System.Text.UTF8Encoding]::new($false))
+}
+
 function Sync-Payload {
     New-Item -ItemType Directory -Force -Path $PayloadDir | Out-Null
     New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 
     $payloadAssets = Join-Path $PayloadDir 'assets'
+    $payloadResources = Join-Path $PayloadDir 'resources'
     $payloadOutside = Join-Path $PayloadDir 'outside'
+    $payloadMsi = Join-Path $PayloadDir 'msi'
     Assert-SafePath -Path $payloadAssets -ExpectedParent $SandboxDir
     if (Test-Path -LiteralPath $payloadAssets) {
         Remove-Item -LiteralPath $payloadAssets -Recurse -Force
     }
+    Assert-SafePath -Path $payloadResources -ExpectedParent $SandboxDir
+    if (Test-Path -LiteralPath $payloadResources) {
+        Remove-Item -LiteralPath $payloadResources -Recurse -Force
+    }
     Assert-SafePath -Path $payloadOutside -ExpectedParent $SandboxDir
     if (Test-Path -LiteralPath $payloadOutside) {
         Remove-Item -LiteralPath $payloadOutside -Recurse -Force
+    }
+    Assert-SafePath -Path $payloadMsi -ExpectedParent $SandboxDir
+    if (Test-Path -LiteralPath $payloadMsi) {
+        Remove-Item -LiteralPath $payloadMsi -Recurse -Force
     }
 
     foreach ($name in @('WindowsZshInstaller.ps1', 'Install.cmd', 'Clean.cmd', 'Restore.cmd', 'Repair.cmd', 'README.md')) {
@@ -300,10 +407,16 @@ function Sync-Payload {
         New-Item -ItemType Directory -Force -Path $payloadAssets | Out-Null
     }
 
+    $resources = Join-Path $ProjectRoot 'resources'
+    if (Test-Path -LiteralPath $resources) {
+        Copy-Item -LiteralPath $resources -Destination $payloadResources -Recurse -Force
+    } else {
+        New-Item -ItemType Directory -Force -Path $payloadResources | Out-Null
+    }
+
     if ($WithWindowsTerminal) {
         New-Item -ItemType Directory -Force -Path $payloadOutside | Out-Null
-        $outside = Join-Path $ProjectRoot 'outside'
-        if (Test-Path -LiteralPath $outside) {
+        foreach ($outside in @(Get-ExternalToolRoots)) {
             Get-ChildItem -LiteralPath $outside -File -Force |
                 Where-Object {
                     $_.Extension -in @('.msixbundle', '.msix', '.appx', '.appxbundle') -and
@@ -314,14 +427,58 @@ function Sync-Payload {
                 }
         }
     }
+
+    if ($MsiLifecycle -or $MsiUiSmoke) {
+        if ($MsiLifecycle -and -not $OldMsiPath) {
+            throw 'MsiLifecycle requires -OldMsiPath.'
+        }
+        if (-not $OldMsiPath -or -not $NewMsiPath) {
+            if (-not $NewMsiPath) {
+                throw 'MSI Sandbox testing requires -NewMsiPath.'
+            }
+        }
+        foreach ($path in @($OldMsiPath, $NewMsiPath) | Where-Object { $_ }) {
+            if (-not (Test-Path -LiteralPath $path)) {
+                throw "MSI file does not exist: $path"
+            }
+        }
+        New-Item -ItemType Directory -Force -Path $payloadMsi | Out-Null
+        if ($OldMsiPath) {
+            Copy-Item -LiteralPath $OldMsiPath -Destination (Join-Path $payloadMsi 'old.msi') -Force
+        }
+        Copy-Item -LiteralPath $NewMsiPath -Destination (Join-Path $payloadMsi 'new.msi') -Force
+    }
+
+    if ($NewMsiPath -and -not ($MsiLifecycle -or $MsiUiSmoke)) {
+        if (-not (Test-Path -LiteralPath $NewMsiPath)) {
+            throw "MSI file does not exist: $NewMsiPath"
+        }
+        Copy-Item -LiteralPath $NewMsiPath -Destination (Join-Path $PayloadDir (Split-Path -Leaf $NewMsiPath)) -Force
+    }
+
+    Write-PayloadManifest
 }
 
 function Write-Wsb {
     $hostFolder = $SandboxDir
     $runnerArguments = ''
     if ($WithWindowsTerminal) {
-        $runnerArguments = ' -InstallWindowsTerminal'
+        $runnerArguments += ' -InstallWindowsTerminal'
     }
+    if ($MsiLifecycle) {
+        $runnerArguments += ' -MsiLifecycle'
+    }
+    if ($MsiUiSmoke) {
+        $runnerArguments += ' -MsiUiSmoke'
+    }
+    if ($LongRunning) {
+        $runnerArguments += ' -WatchPayload'
+    }
+    $runnerCommand = 'cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\Desktop\sandbox\payload\Run-SandboxTest.ps1"' + $runnerArguments
+    if ($MsiUiSmoke) {
+        $runnerCommand = 'cmd.exe /c start "Windows Zsh Installer Sandbox Runner" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\Desktop\sandbox\payload\Run-SandboxTest.ps1"' + $runnerArguments
+    }
+
     $xml = @"
 <Configuration>
   <Networking>Enable</Networking>
@@ -333,7 +490,7 @@ function Write-Wsb {
     </MappedFolder>
   </MappedFolders>
   <LogonCommand>
-    <Command>cmd.exe /c powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\Desktop\sandbox\payload\Run-SandboxTest.ps1"$runnerArguments</Command>
+    <Command>$runnerCommand</Command>
   </LogonCommand>
 </Configuration>
 "@
@@ -360,6 +517,13 @@ function Show-UsefulTail {
     }
 }
 
+if ($SyncOnly) {
+    New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+    Sync-Payload
+    Write-Monitor "Payload synchronized for the running Sandbox. Manifest: $(Join-Path $PayloadDir 'payload-manifest.json')"
+    return
+}
+
 if (Get-SandboxProcesses) {
     throw 'Windows Sandbox is already running. Close it first, then run this test again.'
 }
@@ -383,6 +547,17 @@ if (-not (Test-Path -LiteralPath $windowsSandbox)) {
 
 $process = Start-Process -FilePath $windowsSandbox -ArgumentList ('"' + $WsbPath + '"') -PassThru
 Write-Monitor "Launcher process id: $($process.Id)"
+
+if ($KeepSandboxVisible) {
+    Write-Monitor 'Keeping Windows Sandbox visible because -KeepSandboxVisible was specified.'
+} else {
+    [void](Minimize-SandboxWindowAfterStartup)
+}
+
+if ($LongRunning) {
+    Write-Monitor 'Long-running Sandbox started. This host command will return; use -SyncOnly with a new MSI path to update the mapped payload without closing Sandbox.'
+    return
+}
 
 $started = $false
 $lastPrintedAt = -999

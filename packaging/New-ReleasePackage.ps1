@@ -44,7 +44,7 @@ $files = @(
     'README.md',
     'PLAN.md',
     'EXPERIMENTS.md',
-    'AGENT.md',
+    'AGENTS.md',
     '.gitignore'
 )
 
@@ -55,11 +55,18 @@ foreach ($file in $files) {
     }
 }
 
-foreach ($dir in @('assets', 'packaging')) {
+foreach ($dir in @('assets', 'packaging', 'resources')) {
     $source = Join-Path $RepoRoot $dir
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination (Join-Path $packageRoot $dir) -Recurse -Force
     }
+}
+
+$msiPath = Join-Path $OutputDirectory "WindowsZshInstaller-$version.msi"
+if (Test-Path -LiteralPath $msiPath) {
+    Copy-Item -LiteralPath $msiPath -Destination (Join-Path $packageRoot (Split-Path -Leaf $msiPath)) -Force
+} else {
+    Write-Warning "No matching MSI found at $msiPath. The script package will not be able to self-register in Apps & Features unless an MSI is placed beside it."
 }
 
 $zipPath = Join-Path $OutputDirectory "WindowsZshInstaller-$version.zip"
