@@ -267,8 +267,16 @@ if an optional feature is not configured, `repair` leaves it disabled.
 The first MSI is generated with:
 
 ```powershell
+.\eng\Bootstrap-BuildEnvironment.ps1 -InstallMissing
 .\packaging\Build-Msi.ps1
 ```
+
+`Bootstrap-BuildEnvironment.ps1` installs missing portable build tools such as
+WiX v3.11.2 under `%USERPROFILE%\Projects\Common Files` or the directory named
+by `WZI_COMMON_FILES`. It does not install WiX system-wide, does not modify the
+global PATH, and does not create repo-local `outside\tools` caches. On offline
+machines, place `wix311-binaries.zip` directly under Common Files first, then
+run the same bootstrap command.
 
 It writes:
 
@@ -296,9 +304,11 @@ When a direct script install, repair, or modify completes, the script looks for
 a same-version `WindowsZshInstaller-<version>.msi` next to the script, in
 `out\`, or in a parent `out\` directory. If it finds one, it invokes Windows
 Installer in adopt/register-existing mode so Windows Settings / Apps &
-Features shows the product even for a script-first install. If no local MSI is
-available, the script logs a warning and leaves the actual zsh installation in
-place.
+Features shows the product even for a script-first install. Script `modify` also
+uses that same-version MSI to refresh Windows Installer feature state. If no
+same-version local MSI is available, the script logs a warning and leaves the
+actual zsh installation in place. It does not fall back to an arbitrary older or
+newer `WindowsZshInstaller-*.msi`.
 
 When a direct script clean runs against an MSI-registered product, it removes
 the Windows Installer registration with `WZI_SKIP_CLEAN=1` after the script has

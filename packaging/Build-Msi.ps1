@@ -1,6 +1,7 @@
 param(
     [string]$OutputDirectory,
     [string]$ToolsDirectory,
+    [string]$WixToolsetPath,
     [string]$VersionOverride,
     [string]$Culture = 'en-US',
     [switch]$SkipToolDownload,
@@ -26,10 +27,12 @@ if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path $RepoRoot 'out'
 }
 if (-not $ToolsDirectory) {
-    if ($env:USERPROFILE) {
+    if ($env:WZI_COMMON_FILES) {
+        $ToolsDirectory = $env:WZI_COMMON_FILES
+    } elseif ($env:USERPROFILE) {
         $ToolsDirectory = Join-Path $env:USERPROFILE 'Projects\Common Files'
     } else {
-        $ToolsDirectory = Join-Path $RepoRoot 'outside\tools'
+        $ToolsDirectory = $null
     }
 }
 
@@ -123,31 +126,82 @@ function Get-RequiredFilePath {
     return $path
 }
 
+function Test-WixToolsetRoot {
+    param([string]$Path)
+
+    if (-not $Path) {
+        return $false
+    }
+    $candle = Join-Path $Path 'candle.exe'
+    $light = Join-Path $Path 'light.exe'
+    return ((Test-Path -LiteralPath $candle) -and (Test-Path -LiteralPath $light))
+}
+
+function Assert-ToolCachePath {
+    param(
+        [string]$Path,
+        [string]$ExpectedParent
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $fullParent = [System.IO.Path]::GetFullPath($ExpectedParent).TrimEnd('\')
+    if (-not $fullPath.StartsWith($fullParent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to modify tool cache path outside shared tools directory: $Path"
+    }
+}
+
 function Get-WixToolsetPath {
+    if ($WixToolsetPath) {
+        if (Test-WixToolsetRoot -Path $WixToolsetPath) {
+            return ([System.IO.Path]::GetFullPath($WixToolsetPath))
+        }
+        throw "-WixToolsetPath does not contain candle.exe and light.exe: $WixToolsetPath"
+    }
+
     $candidate = Get-Command -Name candle.exe -ErrorAction SilentlyContinue
     if ($candidate) {
         $toolRoot = Split-Path -Parent $candidate.Source
-        $light = Join-Path $toolRoot 'light.exe'
-        if (Test-Path -LiteralPath $light) {
+        if (Test-WixToolsetRoot -Path $toolRoot) {
             return $toolRoot
         }
+    }
+
+    if ($ToolsDirectory) {
+        $toolRoot = Join-Path $ToolsDirectory "wix-$WixVersion"
+        if (Test-WixToolsetRoot -Path $toolRoot) {
+            return $toolRoot
+        }
+    }
+
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (-not $base) {
+            continue
+        }
+        $installedRoot = Join-Path $base 'WiX Toolset v3.11\bin'
+        if (Test-WixToolsetRoot -Path $installedRoot) {
+            return $installedRoot
+        }
+    }
+
+    if (-not $ToolsDirectory) {
+        throw "WiX Toolset v$WixVersion was not found and no shared tools directory could be resolved. Set WZI_COMMON_FILES, pass -ToolsDirectory, pass -WixToolsetPath, or run .\eng\Bootstrap-BuildEnvironment.ps1 -InstallMissing."
     }
 
     $toolRoot = Join-Path $ToolsDirectory "wix-$WixVersion"
     $candle = Join-Path $toolRoot 'candle.exe'
     $light = Join-Path $toolRoot 'light.exe'
-    if ((Test-Path -LiteralPath $candle) -and (Test-Path -LiteralPath $light)) {
-        return $toolRoot
-    }
 
     if ($SkipToolDownload) {
-        throw "WiX Toolset was not found. Install WiX v3.11 or rerun without -SkipToolDownload."
+        throw "WiX Toolset v$WixVersion was not found. Run .\eng\Bootstrap-BuildEnvironment.ps1 -InstallMissing, pass -WixToolsetPath, or rerun without -SkipToolDownload to download portable WiX into the shared tools directory: $ToolsDirectory"
     }
 
     New-Item -ItemType Directory -Force -Path $ToolsDirectory | Out-Null
     $zipPath = Join-Path $ToolsDirectory $WixZipName
+    Assert-ToolCachePath -Path $zipPath -ExpectedParent $ToolsDirectory
+    Assert-ToolCachePath -Path $toolRoot -ExpectedParent $ToolsDirectory
+
     if (-not (Test-Path -LiteralPath $zipPath)) {
-        Write-Host "Downloading WiX Toolset $WixVersion binaries..."
+        Write-Host "Downloading WiX Toolset $WixVersion binaries to $zipPath..."
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -Uri $WixDownloadUrl -OutFile $zipPath -UseBasicParsing
     }

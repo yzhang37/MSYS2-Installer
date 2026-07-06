@@ -2495,19 +2495,6 @@ function Get-LocalMsiPackagePath {
         }
     }
 
-    foreach ($root in @($candidateRoots | Select-Object -Unique)) {
-        if (-not $root -or -not (Test-Path -LiteralPath $root)) {
-            continue
-        }
-
-        $candidate = Get-ChildItem -LiteralPath $root -Filter 'WindowsZshInstaller-*.msi' -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-        if ($candidate) {
-            return $candidate.FullName
-        }
-    }
-
     return $null
 }
 
@@ -2574,7 +2561,7 @@ function Sync-MsiRegistrationAfterScriptMaintenance {
     $status = Get-MsiOwnershipStatus
     if ($status.IsRegistered) {
         $versions = @($status.Entries | ForEach-Object { $_.DisplayVersion } | Where-Object { $_ } | Select-Object -Unique)
-        $needsMsiRefresh = ($versions.Count -eq 0 -or ($versions -notcontains $Script:InstallerVersion))
+        $needsMsiRefresh = ($versions.Count -eq 0 -or ($versions -notcontains $Script:InstallerVersion) -or $Reason -eq 'modify')
         if (-not $needsMsiRefresh) {
             Write-InstallerEvent -Type log -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already registered with Windows Installer version $Script:InstallerVersion; leaving MSI registration in place after script $Reason."
             return
@@ -2583,7 +2570,11 @@ function Sync-MsiRegistrationAfterScriptMaintenance {
         $msiPathForRefresh = Get-LocalMsiPackagePath
         if (-not $msiPathForRefresh) {
             $versionText = if ($versions.Count -gt 0) { ($versions -join ', ') } else { 'unknown' }
-            Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already MSI-registered, but no local MSI package was found to refresh registration from version $versionText to $Script:InstallerVersion after script $Reason."
+            if ($Reason -eq 'modify') {
+                Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already MSI-registered, but no same-version local MSI package was found to refresh Windows Installer feature state after script modify."
+            } else {
+                Write-InstallerEvent -Type warning -Phase 'msi' -Percent -1 -Message "$Script:ProductName is already MSI-registered, but no same-version local MSI package was found to refresh registration from version $versionText to $Script:InstallerVersion after script $Reason."
+            }
             return
         }
 

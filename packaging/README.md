@@ -99,13 +99,20 @@ MSI and script ownership rules:
   cautious area: it should avoid creating duplicate product registrations if a
   developer rebuilt the same version with a different ProductCode.
 
-Build it with:
+Bootstrap the local build tools, then build:
 
 ```powershell
+.\eng\Bootstrap-BuildEnvironment.ps1 -InstallMissing
 .\packaging\Build-Msi.ps1
 ```
 
-The script writes:
+The bootstrap script installs missing portable build tools under
+`%USERPROFILE%\Projects\Common Files` or `WZI_COMMON_FILES`. It does not install
+WiX system-wide, does not modify global PATH, and does not create repo-local
+`outside\tools` caches. On offline machines, place `wix311-binaries.zip`
+directly under Common Files first, then run the same bootstrap command.
+
+The build script writes:
 
 ```text
 out\WindowsZshInstaller-<version>.msi
@@ -116,11 +123,13 @@ The release zip builder also includes the same-version MSI when it exists in
 and then register the product in Windows Settings / Apps & Features through the
 same MSI control plane.
 
-If WiX v3.11 is not installed, the build script uses the shared tool cache at
-`C:\Users\lacus\Projects\Common Files`, expecting or creating
-`wix-3.11.2` and `wix311-binaries.zip` directly under that directory. Pass
-`-SkipToolDownload` to require an already-installed or already-cached WiX
-toolset.
+WiX discovery order is: explicit `-WixToolsetPath`, `candle.exe` on PATH,
+`wix-3.11.2` under the shared Common Files directory, and common WiX v3.11
+Program Files install locations. The shared directory is `WZI_COMMON_FILES` when
+set, otherwise `%USERPROFILE%\Projects\Common Files`. If WiX is missing,
+`-SkipToolDownload` fails with a bootstrap hint; without `-SkipToolDownload`,
+`Build-Msi.ps1` downloads the portable `wix311-binaries.zip` into Common Files.
+It must never fall back to repo-local `outside\tools`.
 
 By default the build suppresses WiX ICE validation with `light.exe -sval`,
 because some development environments cannot run the Windows Installer ICE
@@ -292,13 +301,19 @@ ignored by Git.
 
 ## Sandbox WT test input
 
-Default Windows Sandbox images do not include Windows Terminal. For a with-WT
-Sandbox run, place a Windows Terminal `.msixbundle` plus any needed AppX
-dependencies directly under `C:\Users\lacus\Projects\Common Files`, then run:
+Default Windows Sandbox images do not include Windows Terminal. The checked-in
+static `.wsb` files were removed because Windows Sandbox requires absolute host
+paths. Generate the active Sandbox configuration from the current repository
+root instead:
 
 ```powershell
+.\sandbox\Start-SandboxTest.ps1
 .\sandbox\Start-SandboxTest.ps1 -WithWindowsTerminal
 ```
+
+For a with-WT Sandbox run, place a Windows Terminal `.msixbundle` plus any
+needed AppX dependencies directly under the shared Common Files directory, then
+run the with-WT command above.
 
 If no local package is present, the Sandbox runner tries `winget install
 Microsoft.WindowsTerminal`. If `winget` is also unavailable, it downloads the
